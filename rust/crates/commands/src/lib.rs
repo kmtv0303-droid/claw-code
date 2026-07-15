@@ -132,7 +132,7 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         name: "mcp",
         aliases: &[],
         summary: "Inspect configured MCP servers",
-        argument_hint: Some("[list|show <server>|help]"),
+        argument_hint: Some("[list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"),
         resume_supported: true,
     },
     SlashCommandSpec {
@@ -1371,7 +1371,7 @@ pub fn validate_slash_command_input(
         "config" => SlashCommand::Config {
             section: parse_config_section(&args)?,
         },
-        "mcp" => parse_mcp_command(&args)?,
+        "mcp" => parse_mcp_command(&args, remainder.as_deref())?,
         "memory" => {
             validate_no_args(command, &args)?;
             SlashCommand::Memory
@@ -1676,7 +1676,10 @@ fn parse_session_command(args: &[&str]) -> Result<SlashCommand, SlashCommandPars
     }
 }
 
-fn parse_mcp_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseError> {
+fn parse_mcp_command(
+    args: &[&str],
+    remainder: Option<&str>,
+) -> Result<SlashCommand, SlashCommandParseError> {
     match args {
         [] => Ok(SlashCommand::Mcp {
             action: None,
@@ -1701,14 +1704,53 @@ fn parse_mcp_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseErr
             "mcp",
             "/mcp show <server>",
         )),
+        ["get"] => Err(command_error(
+            "missing_argument: mcp get requires a server name.",
+            "mcp",
+            "/mcp get <server>",
+        )),
+        ["get", target] => Ok(SlashCommand::Mcp {
+            action: Some("get".to_string()),
+            target: Some((*target).to_string()),
+        }),
+        ["get", ..] => Err(command_error(
+            "Unexpected arguments for /mcp get.",
+            "mcp",
+            "/mcp get <server>",
+        )),
+        ["add"] => Err(command_error(
+            "missing_argument: mcp add requires a server name and target.",
+            "mcp",
+            "/mcp add [--transport stdio|sse|http|ws] [--scope local|project|user] <name> <url | command> [args...]",
+        )),
+        ["add-json"] => Err(command_error(
+            "missing_argument: mcp add-json requires a server name and a JSON definition.",
+            "mcp",
+            "/mcp add-json [--scope local|project|user] <name> <json>",
+        )),
+        ["remove"] => Err(command_error(
+            "missing_argument: mcp remove requires a server name.",
+            "mcp",
+            "/mcp remove [--scope local|project|user] <server>",
+        )),
+        // Mutation verbs keep the raw remainder so quoting inside header
+        // values and JSON payloads survives to the argument parser.
+        [verb @ ("add" | "add-json" | "remove"), ..] => {
+            let raw = remainder.unwrap_or_default().trim_start();
+            let rest = raw.strip_prefix(verb).map(str::trim).unwrap_or_default();
+            Ok(SlashCommand::Mcp {
+                action: Some((*verb).to_string()),
+                target: (!rest.is_empty()).then(|| rest.to_string()),
+            })
+        }
         ["help" | "-h" | "--help"] => Ok(SlashCommand::Mcp {
             action: Some("help".to_string()),
             target: None,
         }),
         [action, ..] => Err(command_error(
-            &format!("Unknown /mcp action '{action}'. Use list, show <server>, or help."),
+            &format!("Unknown /mcp action '{action}'. Use list, show <server>, get <server>, add, add-json, remove, or help."),
             "mcp",
-            "/mcp [list|show <server>|help]",
+            "/mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
         )),
     }
 }
@@ -3208,6 +3250,52 @@ fn render_mcp_report_for(
                 )),
             }
         }
+        Some("get") => Ok(render_mcp_missing_argument_text("get")),
+        Some(args) if args.split_whitespace().next() == Some("get") => {
+            // `mcp get` is the docs-parity alias for `mcp show`.
+            let mut parts = args.split_whitespace();
+            let _ = parts.next();
+            let Some(server_name) = parts.next() else {
+                return Ok(render_mcp_missing_argument_text("get"));
+            };
+            if parts.next().is_some() {
+                return Ok(render_mcp_usage(Some(args)));
+            }
+            match loader.load() {
+                Ok(runtime_config) => Ok(render_mcp_server_report(
+                    cwd,
+                    server_name,
+                    runtime_config.mcp(),
+                )),
+                Err(err) => Ok(format!(
+                    "Config load error\n  Status           fail\n  Summary          runtime config failed to load; cannot resolve `{server_name}`\n  Details          {err}\n  Hint             `claw doctor` classifies config parse errors; fix the listed field and rerun"
+                )),
+            }
+        }
+        Some(args) if args.split_whitespace().next() == Some("add") => {
+            let rest = args.trim_start().strip_prefix("add").unwrap_or_default();
+            match execute_mcp_add(rest, cwd, loader.config_home()) {
+                Ok(outcome) => Ok(render_mcp_mutation_text(&outcome)),
+                Err(failure) => Ok(render_mcp_mutation_failure_text(&failure)),
+            }
+        }
+        Some(args) if args.split_whitespace().next() == Some("add-json") => {
+            let rest = args
+                .trim_start()
+                .strip_prefix("add-json")
+                .unwrap_or_default();
+            match execute_mcp_add_json(rest, cwd, loader.config_home()) {
+                Ok(outcome) => Ok(render_mcp_mutation_text(&outcome)),
+                Err(failure) => Ok(render_mcp_mutation_failure_text(&failure)),
+            }
+        }
+        Some(args) if args.split_whitespace().next() == Some("remove") => {
+            let rest = args.trim_start().strip_prefix("remove").unwrap_or_default();
+            match execute_mcp_remove(rest, cwd, loader.config_home()) {
+                Ok(outcome) => Ok(render_mcp_mutation_text(&outcome)),
+                Err(failure) => Ok(render_mcp_mutation_failure_text(&failure)),
+            }
+        }
         Some(args) if args.split_whitespace().next() == Some("list") && args.contains(' ') => {
             // `mcp list <filter>` — list does not accept arguments; treat as unsupported action.
             Ok(render_mcp_unsupported_action_text(
@@ -3227,7 +3315,7 @@ fn render_mcp_report_for(
 
 fn render_mcp_unsupported_action_text(action: &str, hint: &str) -> String {
     format!(
-        "MCP\n  Error            unsupported action '{action}'\n  Hint             {hint}\n  Usage            /mcp [list|show <server>|help]"
+        "MCP\n  Error            unsupported action '{action}'\n  Hint             {hint}\n  Usage            /mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"
     )
 }
 
@@ -3240,8 +3328,8 @@ fn render_mcp_unsupported_action_json(action: &str, hint: &str) -> Value {
         "requested_action": action,
         "hint": hint,
         "usage": {
-            "slash_command": "/mcp [list|show <server>|help]",
-            "direct_cli": "claw mcp [list|show <server>|help]",
+            "slash_command": "/mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
+            "direct_cli": "claw mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
         },
     })
 }
@@ -3339,6 +3427,74 @@ fn render_mcp_report_json_for(
                 })),
             }
         }
+        Some("get") => Ok(render_mcp_missing_argument_json("get")),
+        Some(args) if args.split_whitespace().next() == Some("get") => {
+            // `mcp get` is the docs-parity alias for `mcp show`.
+            let mut parts = args.split_whitespace();
+            let _ = parts.next();
+            let Some(server_name) = parts.next() else {
+                return Ok(render_mcp_missing_argument_json("get"));
+            };
+            if parts.next().is_some() {
+                return Ok(render_mcp_usage_json(Some(args)));
+            }
+            match load_runtime_config_without_stderr_warnings(loader) {
+                Ok(runtime_config) => {
+                    let mut value =
+                        render_mcp_server_report_json(cwd, server_name, runtime_config.mcp());
+                    if let Some(map) = value.as_object_mut() {
+                        map.insert("action".to_string(), Value::String("get".to_string()));
+                        if map.get("found") == Some(&Value::Bool(true)) {
+                            map.insert(
+                                "status".to_string(),
+                                Value::String(
+                                    if runtime_config.mcp().has_invalid_servers() {
+                                        "degraded"
+                                    } else {
+                                        "ok"
+                                    }
+                                    .to_string(),
+                                ),
+                            );
+                        }
+                        map.insert("config_load_error".to_string(), Value::Null);
+                    }
+                    Ok(value)
+                }
+                Err(err) => Ok(serde_json::json!({
+                    "kind": "mcp",
+                    "action": "get",
+                    "server": server_name,
+                    "status": "degraded",
+                    "config_load_error": err.to_string(),
+                    "working_directory": cwd.display().to_string(),
+                })),
+            }
+        }
+        Some(args) if args.split_whitespace().next() == Some("add") => {
+            let rest = args.trim_start().strip_prefix("add").unwrap_or_default();
+            match execute_mcp_add(rest, cwd, loader.config_home()) {
+                Ok(outcome) => Ok(render_mcp_mutation_json(&outcome)),
+                Err(failure) => Ok(render_mcp_mutation_failure_json(&failure)),
+            }
+        }
+        Some(args) if args.split_whitespace().next() == Some("add-json") => {
+            let rest = args
+                .trim_start()
+                .strip_prefix("add-json")
+                .unwrap_or_default();
+            match execute_mcp_add_json(rest, cwd, loader.config_home()) {
+                Ok(outcome) => Ok(render_mcp_mutation_json(&outcome)),
+                Err(failure) => Ok(render_mcp_mutation_failure_json(&failure)),
+            }
+        }
+        Some(args) if args.split_whitespace().next() == Some("remove") => {
+            let rest = args.trim_start().strip_prefix("remove").unwrap_or_default();
+            match execute_mcp_remove(rest, cwd, loader.config_home()) {
+                Ok(outcome) => Ok(render_mcp_mutation_json(&outcome)),
+                Err(failure) => Ok(render_mcp_mutation_failure_json(&failure)),
+            }
+        }
         Some(args) if args.split_whitespace().next() == Some("list") && args.contains(' ') => {
             Ok(render_mcp_unsupported_action_json(
                 args,
@@ -3352,15 +3508,867 @@ fn render_mcp_report_json_for(
             ))
         }
         Some(args) => {
-            // #681: unsupported mutation verbs (add, remove, delete, enable, disable)
-            // and other unknown sub-actions return a typed error instead of help with exit 0.
+            // #681: unsupported mutation verbs (delete, enable, disable) and
+            // other unknown sub-actions return a typed error instead of help with exit 0.
             let verb = args.split_whitespace().next().unwrap_or(args);
             Ok(render_mcp_unsupported_action_json(
                 args,
-                &format!("`{verb}` is not a supported MCP sub-action; supported actions: list, show, help"),
+                &format!("`{verb}` is not a supported MCP sub-action; supported actions: list, show, get, add, add-json, remove, help"),
             ))
         }
     }
+}
+
+// ---- MCP config management (add / add-json / remove) ----
+
+/// Configuration scope for MCP server management, mirroring the documented
+/// Claude Code scopes: `local` (private, default), `project` (shared via
+/// `.mcp.json`), and `user` (all projects on this machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpScope {
+    Local,
+    Project,
+    User,
+}
+
+impl McpScope {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "local" => Some(Self::Local),
+            "project" => Some(Self::Project),
+            "user" | "global" => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Project => "project",
+            Self::User => "user",
+        }
+    }
+
+    /// The config file each scope writes to. Project scope uses the shared
+    /// `.mcp.json` at the project root so the entry can be checked into
+    /// version control; local and user scopes use claw settings files.
+    fn file_for(self, cwd: &Path, config_home: &Path) -> PathBuf {
+        match self {
+            Self::Local => cwd.join(".claw").join("settings.local.json"),
+            Self::Project => cwd.join(".mcp.json"),
+            Self::User => config_home.join("settings.json"),
+        }
+    }
+}
+
+/// Outcome of a successful MCP config mutation.
+struct McpMutationOutcome {
+    action: &'static str,
+    server: String,
+    scope: McpScope,
+    file: PathBuf,
+    transport: Option<String>,
+    replaced: bool,
+}
+
+/// Typed failure for MCP config mutations, rendered on both surfaces.
+struct McpCommandFailure {
+    action: &'static str,
+    error_kind: &'static str,
+    message: String,
+    hint: String,
+}
+
+impl McpCommandFailure {
+    fn new(
+        action: &'static str,
+        error_kind: &'static str,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            action,
+            error_kind,
+            message: message.into(),
+            hint: hint.into(),
+        }
+    }
+}
+
+const MCP_USAGE_SLASH: &str =
+    "/mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]";
+const MCP_USAGE_CLI: &str =
+    "claw mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]";
+const MCP_ADD_USAGE: &str = "claw mcp add [--transport stdio|sse|http|ws] [--scope local|project|user] [--env KEY=value] [--header \"Name: value\"] <name> <url | command> [args...]";
+const MCP_ADD_JSON_USAGE: &str =
+    "claw mcp add-json [--scope local|project|user] <name> <json-config>";
+const MCP_REMOVE_USAGE: &str = "claw mcp remove [--scope local|project|user] <name>";
+
+/// Split the next whitespace-delimited token off `input`, honoring single and
+/// double quotes so values like `--header "Authorization: Bearer token"`
+/// survive as one token. Returns the token and the remaining input.
+fn next_mcp_token(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut token = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if in_double && matches!(chars.peek(), Some((_, '"'))) => {
+                let (_, quote) = chars.next().expect("peeked quote");
+                token.push(quote);
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                return Some((token, &trimmed[index..]));
+            }
+            c => token.push(c),
+        }
+    }
+    Some((token, ""))
+}
+
+/// Tokenize a full MCP argument string with quote awareness.
+fn tokenize_mcp_args(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut rest = raw;
+    while let Some((token, remaining)) = next_mcp_token(rest) {
+        tokens.push(token);
+        rest = remaining;
+    }
+    tokens
+}
+
+fn is_valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn parse_mcp_scope_value(
+    action: &'static str,
+    value: Option<String>,
+    usage: &str,
+) -> Result<McpScope, McpCommandFailure> {
+    let Some(value) = value else {
+        return Err(McpCommandFailure::new(
+            action,
+            "missing_flag_value",
+            "--scope requires a value",
+            format!("Usage: {usage}"),
+        ));
+    };
+    McpScope::parse(&value).ok_or_else(|| {
+        McpCommandFailure::new(
+            action,
+            "invalid_flag_value",
+            format!("unknown scope '{value}'"),
+            "Supported scopes: local (default), project, user",
+        )
+    })
+}
+
+/// Parsed `mcp add` request.
+struct McpAddRequest {
+    name: String,
+    scope: McpScope,
+    transport: String,
+    positionals: Vec<String>,
+    command_tail: Vec<String>,
+    env: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_mcp_add_args(raw: &str) -> Result<McpAddRequest, McpCommandFailure> {
+    let action = "add";
+    let mut tokens = tokenize_mcp_args(raw).into_iter();
+    let mut transport: Option<String> = None;
+    let mut scope: Option<McpScope> = None;
+    let mut env = Vec::new();
+    let mut headers = Vec::new();
+    let mut positionals = Vec::new();
+    let mut command_tail = Vec::new();
+
+    while let Some(token) = tokens.next() {
+        match token.as_str() {
+            "--" => {
+                // Everything after `--` belongs to the stdio server command.
+                command_tail.extend(tokens.by_ref());
+                break;
+            }
+            "--transport" | "-t" => {
+                let Some(value) = tokens.next() else {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "missing_flag_value",
+                        "--transport requires a value",
+                        format!("Usage: {MCP_ADD_USAGE}"),
+                    ));
+                };
+                // `streamable-http` is the MCP spec name for the HTTP transport.
+                let normalized = if value == "streamable-http" {
+                    "http".to_string()
+                } else {
+                    value
+                };
+                if !matches!(normalized.as_str(), "stdio" | "sse" | "http" | "ws") {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "invalid_flag_value",
+                        format!("unknown transport '{normalized}'"),
+                        "Supported transports: stdio (default), sse, http, ws",
+                    ));
+                }
+                transport = Some(normalized);
+            }
+            "--scope" | "-s" => {
+                scope = Some(parse_mcp_scope_value(action, tokens.next(), MCP_ADD_USAGE)?);
+            }
+            "--env" | "-e" => {
+                let Some(value) = tokens.next() else {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "missing_flag_value",
+                        "--env requires a KEY=value argument",
+                        format!("Usage: {MCP_ADD_USAGE}"),
+                    ));
+                };
+                let Some((key, val)) = value.split_once('=') else {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "invalid_flag_value",
+                        format!("--env value '{value}' is not KEY=value"),
+                        "Pass environment variables as --env KEY=value",
+                    ));
+                };
+                if key.is_empty() {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "invalid_flag_value",
+                        "--env key must not be empty",
+                        "Pass environment variables as --env KEY=value",
+                    ));
+                }
+                env.push((key.to_string(), val.to_string()));
+            }
+            "--header" | "-H" => {
+                let Some(value) = tokens.next() else {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "missing_flag_value",
+                        "--header requires a \"Name: value\" argument",
+                        format!("Usage: {MCP_ADD_USAGE}"),
+                    ));
+                };
+                let Some((key, val)) = value.split_once(':') else {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "invalid_flag_value",
+                        format!("--header value '{value}' is not \"Name: value\""),
+                        "Pass headers as --header \"Name: value\"",
+                    ));
+                };
+                let key = key.trim();
+                if key.is_empty() {
+                    return Err(McpCommandFailure::new(
+                        action,
+                        "invalid_flag_value",
+                        "--header name must not be empty",
+                        "Pass headers as --header \"Name: value\"",
+                    ));
+                }
+                headers.push((key.to_string(), val.trim().to_string()));
+            }
+            flag if flag.starts_with('-') && positionals.is_empty() => {
+                return Err(McpCommandFailure::new(
+                    action,
+                    "unknown_option",
+                    format!("unknown option '{flag}' for mcp add"),
+                    format!("Usage: {MCP_ADD_USAGE}"),
+                ));
+            }
+            flag if flag.starts_with('-') => {
+                // A flag-shaped token after positionals started is almost
+                // always a server argument the shell should have seen after
+                // `--`; fail loudly instead of misparsing it.
+                return Err(McpCommandFailure::new(
+                    action,
+                    "unknown_option",
+                    format!("unknown option '{flag}' for mcp add"),
+                    "Separate stdio server arguments with `--`, e.g. claw mcp add my-server -- python server.py --port 8080",
+                ));
+            }
+            positional => positionals.push(positional.to_string()),
+        }
+    }
+
+    let mut positionals = positionals.into_iter();
+    let Some(name) = positionals.next() else {
+        return Err(McpCommandFailure::new(
+            action,
+            "missing_argument",
+            "mcp add requires a server name",
+            format!("Usage: {MCP_ADD_USAGE}"),
+        ));
+    };
+    if !is_valid_mcp_server_name(&name) {
+        return Err(McpCommandFailure::new(
+            action,
+            "invalid_argument",
+            format!("invalid server name '{name}'"),
+            "Server names can contain only letters, numbers, hyphens, and underscores",
+        ));
+    }
+
+    // Without --transport, a URL-shaped target selects http (matching the
+    // runtime's url => http inference); anything else is a stdio command.
+    let rest: Vec<String> = positionals.collect();
+    let transport = transport.unwrap_or_else(|| {
+        if rest
+            .first()
+            .is_some_and(|target| target.contains("://") && command_tail.is_empty())
+        {
+            "http".to_string()
+        } else {
+            "stdio".to_string()
+        }
+    });
+
+    Ok(McpAddRequest {
+        name,
+        scope: scope.unwrap_or(McpScope::Local),
+        transport,
+        positionals: rest,
+        command_tail,
+        env,
+        headers,
+    })
+}
+
+fn mcp_add_entry_from_request(
+    request: &McpAddRequest,
+) -> Result<serde_json::Map<String, Value>, McpCommandFailure> {
+    let action = "add";
+    let mut entry = serde_json::Map::new();
+    entry.insert("type".to_string(), json!(request.transport));
+    if request.transport == "stdio" {
+        if !request.headers.is_empty() {
+            return Err(McpCommandFailure::new(
+                action,
+                "invalid_arguments",
+                "--header is only supported for remote transports (sse, http, ws)",
+                "Use --env KEY=value to pass environment variables to stdio servers",
+            ));
+        }
+        let mut command_parts = request.positionals.clone();
+        command_parts.extend(request.command_tail.iter().cloned());
+        let mut command_parts = command_parts.into_iter();
+        let Some(command) = command_parts.next() else {
+            return Err(McpCommandFailure::new(
+                action,
+                "missing_argument",
+                "mcp add requires a command for stdio servers",
+                format!("Usage: {MCP_ADD_USAGE}"),
+            ));
+        };
+        entry.insert("command".to_string(), json!(command));
+        let args: Vec<String> = command_parts.collect();
+        if !args.is_empty() {
+            entry.insert("args".to_string(), json!(args));
+        }
+        if !request.env.is_empty() {
+            let env: serde_json::Map<String, Value> = request
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), json!(value)))
+                .collect();
+            entry.insert("env".to_string(), Value::Object(env));
+        }
+    } else {
+        if !request.env.is_empty() {
+            return Err(McpCommandFailure::new(
+                action,
+                "invalid_arguments",
+                "--env is only supported for stdio servers",
+                "Use --header \"Name: value\" to authenticate remote servers",
+            ));
+        }
+        if !request.command_tail.is_empty() {
+            return Err(McpCommandFailure::new(
+                action,
+                "invalid_arguments",
+                "`--` command arguments are only supported for stdio servers",
+                format!("Usage: {MCP_ADD_USAGE}"),
+            ));
+        }
+        let mut positionals = request.positionals.iter();
+        let Some(url) = positionals.next() else {
+            return Err(McpCommandFailure::new(
+                action,
+                "missing_argument",
+                format!("mcp add requires a URL for {} servers", request.transport),
+                format!("Usage: {MCP_ADD_USAGE}"),
+            ));
+        };
+        if let Some(extra) = positionals.next() {
+            return Err(McpCommandFailure::new(
+                action,
+                "unexpected_extra_args",
+                format!("unexpected extra argument '{extra}' after the server URL"),
+                format!("Usage: {MCP_ADD_USAGE}"),
+            ));
+        }
+        entry.insert("url".to_string(), json!(url));
+        if !request.headers.is_empty() {
+            let headers: serde_json::Map<String, Value> = request
+                .headers
+                .iter()
+                .map(|(key, value)| (key.clone(), json!(value)))
+                .collect();
+            entry.insert("headers".to_string(), Value::Object(headers));
+        }
+    }
+    Ok(entry)
+}
+
+/// Strip one pair of matching outer quotes from a JSON payload, unescaping
+/// `\"` when the payload was double-quoted (the direct CLI re-quotes argv
+/// tokens that contain whitespace).
+fn unwrap_quoted_json_payload(payload: &str) -> String {
+    let trimmed = payload.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed[1..trimmed.len() - 1].replace("\\\"", "\"");
+    }
+    trimmed.to_string()
+}
+
+fn parse_mcp_add_json_args(
+    raw: &str,
+) -> Result<(String, McpScope, serde_json::Map<String, Value>), McpCommandFailure> {
+    let action = "add-json";
+    let mut scope: Option<McpScope> = None;
+    let mut name: Option<String> = None;
+    let mut rest = raw;
+
+    while name.is_none() {
+        let Some((token, remaining)) = next_mcp_token(rest) else {
+            return Err(McpCommandFailure::new(
+                action,
+                "missing_argument",
+                "mcp add-json requires a server name and a JSON definition",
+                format!("Usage: {MCP_ADD_JSON_USAGE}"),
+            ));
+        };
+        match token.as_str() {
+            "--scope" | "-s" => {
+                let (value, remaining) = match next_mcp_token(remaining) {
+                    Some((value, remaining)) => (Some(value), remaining),
+                    None => (None, remaining),
+                };
+                scope = Some(parse_mcp_scope_value(action, value, MCP_ADD_JSON_USAGE)?);
+                rest = remaining;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(McpCommandFailure::new(
+                    action,
+                    "unknown_option",
+                    format!("unknown option '{flag}' for mcp add-json"),
+                    format!("Usage: {MCP_ADD_JSON_USAGE} (flags go before the server name)"),
+                ));
+            }
+            positional => {
+                name = Some(positional.to_string());
+                rest = remaining;
+            }
+        }
+    }
+
+    let name = name.expect("loop exits only with a name");
+    if !is_valid_mcp_server_name(&name) {
+        return Err(McpCommandFailure::new(
+            action,
+            "invalid_argument",
+            format!("invalid server name '{name}'"),
+            "Server names can contain only letters, numbers, hyphens, and underscores",
+        ));
+    }
+
+    let payload = unwrap_quoted_json_payload(rest);
+    if payload.is_empty() {
+        return Err(McpCommandFailure::new(
+            action,
+            "missing_argument",
+            "mcp add-json requires a JSON server definition",
+            format!("Usage: {MCP_ADD_JSON_USAGE}"),
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&payload).map_err(|error| {
+        let hint = if payload.contains("--scope") {
+            "Place --scope before the server name: claw mcp add-json --scope user <name> <json>"
+                .to_string()
+        } else {
+            format!("JSON parse error: {error}")
+        };
+        McpCommandFailure::new(
+            action,
+            "invalid_json",
+            format!("could not parse JSON definition for '{name}'"),
+            hint,
+        )
+    })?;
+    let Value::Object(mut entry) = parsed else {
+        return Err(McpCommandFailure::new(
+            action,
+            "invalid_json",
+            "the JSON definition must be an object",
+            r#"Example: claw mcp add-json weather '{"type":"http","url":"https://api.example.com/mcp"}'"#,
+        ));
+    };
+
+    // `streamable-http` is the MCP spec name for the HTTP transport.
+    if entry.get("type").and_then(Value::as_str) == Some("streamable-http") {
+        entry.insert("type".to_string(), json!("http"));
+    }
+    let inferred_type = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if entry.contains_key("url") {
+                "http".to_string()
+            } else {
+                "stdio".to_string()
+            }
+        });
+    match inferred_type.as_str() {
+        "stdio" => {
+            if entry.get("command").and_then(Value::as_str).is_none() {
+                return Err(McpCommandFailure::new(
+                    action,
+                    "invalid_json",
+                    "stdio server definitions require a string `command` field",
+                    r#"Example: claw mcp add-json local '{"type":"stdio","command":"npx","args":["-y","server"]}'"#,
+                ));
+            }
+        }
+        "sse" | "http" | "ws" => {
+            if entry.get("url").and_then(Value::as_str).is_none() {
+                return Err(McpCommandFailure::new(
+                    action,
+                    "invalid_json",
+                    format!("{inferred_type} server definitions require a string `url` field"),
+                    r#"Example: claw mcp add-json remote '{"type":"http","url":"https://api.example.com/mcp"}'"#,
+                ));
+            }
+        }
+        other => {
+            return Err(McpCommandFailure::new(
+                action,
+                "invalid_json",
+                format!("unsupported MCP server type '{other}'"),
+                "Supported types: stdio, sse, http, ws",
+            ));
+        }
+    }
+
+    Ok((name, scope.unwrap_or(McpScope::Local), entry))
+}
+
+fn read_mcp_config_file(
+    action: &'static str,
+    path: &Path,
+) -> Result<serde_json::Map<String, Value>, McpCommandFailure> {
+    match fs::read_to_string(path) {
+        Ok(contents) if contents.trim().is_empty() => Ok(serde_json::Map::new()),
+        Ok(contents) => match serde_json::from_str::<Value>(&contents) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(McpCommandFailure::new(
+                action,
+                "config_load_error",
+                format!("{}: top-level value must be a JSON object", path.display()),
+                "Fix the file by hand before managing servers in it",
+            )),
+            Err(error) => Err(McpCommandFailure::new(
+                action,
+                "config_load_error",
+                format!("{}: {error}", path.display()),
+                "Fix the JSON syntax by hand before managing servers in it; refusing to overwrite the file",
+            )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(error) => Err(McpCommandFailure::new(
+            action,
+            "config_load_error",
+            format!("{}: {error}", path.display()),
+            "Check file permissions and retry",
+        )),
+    }
+}
+
+fn write_mcp_config_file(
+    action: &'static str,
+    path: &Path,
+    root: &serde_json::Map<String, Value>,
+) -> Result<(), McpCommandFailure> {
+    if let Some(parent) = path.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return Err(McpCommandFailure::new(
+                action,
+                "config_write_error",
+                format!("{}: {error}", parent.display()),
+                "Check directory permissions and retry",
+            ));
+        }
+    }
+    let rendered = serde_json::to_string_pretty(&Value::Object(root.clone())).map_err(|error| {
+        McpCommandFailure::new(
+            action,
+            "config_write_error",
+            format!("could not serialize config: {error}"),
+            "Check the server definition and retry",
+        )
+    })?;
+    fs::write(path, format!("{rendered}\n")).map_err(|error| {
+        McpCommandFailure::new(
+            action,
+            "config_write_error",
+            format!("{}: {error}", path.display()),
+            "Check file permissions and retry",
+        )
+    })
+}
+
+fn upsert_mcp_server_entry(
+    action: &'static str,
+    path: &Path,
+    name: &str,
+    entry: serde_json::Map<String, Value>,
+) -> Result<bool, McpCommandFailure> {
+    let mut root = read_mcp_config_file(action, path)?;
+    let servers = root
+        .entry("mcpServers".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Value::Object(servers) = servers else {
+        return Err(McpCommandFailure::new(
+            action,
+            "config_load_error",
+            format!("{}: mcpServers must be a JSON object", path.display()),
+            "Fix the file by hand before managing servers in it",
+        ));
+    };
+    let replaced = servers
+        .insert(name.to_string(), Value::Object(entry))
+        .is_some();
+    write_mcp_config_file(action, path, &root)?;
+    Ok(replaced)
+}
+
+fn execute_mcp_add(
+    raw: &str,
+    cwd: &Path,
+    config_home: &Path,
+) -> Result<McpMutationOutcome, McpCommandFailure> {
+    let request = parse_mcp_add_args(raw)?;
+    let entry = mcp_add_entry_from_request(&request)?;
+    let file = request.scope.file_for(cwd, config_home);
+    let replaced = upsert_mcp_server_entry("add", &file, &request.name, entry)?;
+    Ok(McpMutationOutcome {
+        action: "add",
+        server: request.name,
+        scope: request.scope,
+        file,
+        transport: Some(request.transport),
+        replaced,
+    })
+}
+
+fn execute_mcp_add_json(
+    raw: &str,
+    cwd: &Path,
+    config_home: &Path,
+) -> Result<McpMutationOutcome, McpCommandFailure> {
+    let (name, scope, entry) = parse_mcp_add_json_args(raw)?;
+    let transport = entry
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if entry.contains_key("url") {
+                "http".to_string()
+            } else {
+                "stdio".to_string()
+            }
+        });
+    let file = scope.file_for(cwd, config_home);
+    let replaced = upsert_mcp_server_entry("add-json", &file, &name, entry)?;
+    Ok(McpMutationOutcome {
+        action: "add-json",
+        server: name,
+        scope,
+        file,
+        transport: Some(transport),
+        replaced,
+    })
+}
+
+fn execute_mcp_remove(
+    raw: &str,
+    cwd: &Path,
+    config_home: &Path,
+) -> Result<McpMutationOutcome, McpCommandFailure> {
+    let action = "remove";
+    let mut scope: Option<McpScope> = None;
+    let mut name: Option<String> = None;
+    let mut tokens = tokenize_mcp_args(raw).into_iter();
+    while let Some(token) = tokens.next() {
+        match token.as_str() {
+            "--scope" | "-s" => {
+                scope = Some(parse_mcp_scope_value(
+                    action,
+                    tokens.next(),
+                    MCP_REMOVE_USAGE,
+                )?);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(McpCommandFailure::new(
+                    action,
+                    "unknown_option",
+                    format!("unknown option '{flag}' for mcp remove"),
+                    format!("Usage: {MCP_REMOVE_USAGE}"),
+                ));
+            }
+            positional if name.is_none() => name = Some(positional.to_string()),
+            extra => {
+                return Err(McpCommandFailure::new(
+                    action,
+                    "unexpected_extra_args",
+                    format!("unexpected extra argument '{extra}' after the server name"),
+                    format!("Usage: {MCP_REMOVE_USAGE}"),
+                ));
+            }
+        }
+    }
+    let Some(name) = name else {
+        return Err(McpCommandFailure::new(
+            action,
+            "missing_argument",
+            "mcp remove requires a server name",
+            format!("Usage: {MCP_REMOVE_USAGE}"),
+        ));
+    };
+
+    // With an explicit scope, remove only there; otherwise search scopes in
+    // precedence order (local, then project, then user) and remove the first
+    // match, mirroring how the loader resolves duplicate names.
+    let candidates: Vec<McpScope> = scope.map_or_else(
+        || vec![McpScope::Local, McpScope::Project, McpScope::User],
+        |scope| vec![scope],
+    );
+    let mut checked_files = Vec::new();
+    for candidate in candidates {
+        let file = candidate.file_for(cwd, config_home);
+        let mut root = read_mcp_config_file(action, &file)?;
+        let removed = match root.get_mut("mcpServers") {
+            Some(Value::Object(servers)) => servers.remove(&name).is_some(),
+            _ => false,
+        };
+        if removed {
+            write_mcp_config_file(action, &file, &root)?;
+            return Ok(McpMutationOutcome {
+                action,
+                server: name,
+                scope: candidate,
+                file,
+                transport: None,
+                replaced: false,
+            });
+        }
+        checked_files.push(file.display().to_string());
+    }
+    Err(McpCommandFailure::new(
+        action,
+        "not_found",
+        format!("no MCP server named '{name}' found in {}", checked_files.join(", ")),
+        "Run `claw mcp list` to see configured servers; servers defined in other settings files must be removed by hand",
+    ))
+}
+
+fn render_mcp_mutation_text(outcome: &McpMutationOutcome) -> String {
+    let mut lines = vec![
+        format!("MCP {}", outcome.action),
+        format!("  Server           {}", outcome.server),
+    ];
+    if let Some(transport) = &outcome.transport {
+        lines.push(format!("  Transport        {transport}"));
+    }
+    lines.push(format!("  Scope            {}", outcome.scope.label()));
+    lines.push(format!("  File             {}", outcome.file.display()));
+    let result = if outcome.action == "remove" {
+        "removed"
+    } else if outcome.replaced {
+        "updated"
+    } else {
+        "added"
+    };
+    lines.push(format!("  Result           {result}"));
+    lines.push(
+        "  Hint             run `claw mcp list` to verify the configured servers".to_string(),
+    );
+    lines.join("\n")
+}
+
+fn render_mcp_mutation_json(outcome: &McpMutationOutcome) -> Value {
+    let result = if outcome.action == "remove" {
+        "removed"
+    } else if outcome.replaced {
+        "updated"
+    } else {
+        "added"
+    };
+    json!({
+        "kind": "mcp",
+        "action": outcome.action,
+        "ok": true,
+        "status": "ok",
+        "server": outcome.server,
+        "transport": outcome.transport,
+        "scope": outcome.scope.label(),
+        "file": outcome.file.display().to_string(),
+        "result": result,
+    })
+}
+
+fn render_mcp_mutation_failure_text(failure: &McpCommandFailure) -> String {
+    format!(
+        "MCP {}\n  Error            {}\n  Hint             {}\n  Usage            {MCP_USAGE_SLASH}",
+        failure.action, failure.message, failure.hint
+    )
+}
+
+fn render_mcp_mutation_failure_json(failure: &McpCommandFailure) -> Value {
+    json!({
+        "kind": "mcp",
+        "action": failure.action,
+        "ok": false,
+        "status": "error",
+        "error_kind": failure.error_kind,
+        "message": failure.message,
+        "hint": failure.hint,
+        "usage": {
+            "slash_command": MCP_USAGE_SLASH,
+            "direct_cli": MCP_USAGE_CLI,
+        },
+    })
 }
 
 #[must_use]
@@ -4973,9 +5981,13 @@ fn render_skills_usage_json(unexpected: Option<&str>) -> Value {
 fn render_mcp_usage(unexpected: Option<&str>) -> String {
     let mut lines = vec![
         "MCP".to_string(),
-        "  Usage            /mcp [list|show <server>|help]".to_string(),
-        "  Direct CLI       claw mcp [list|show <server>|help]".to_string(),
-        "  Sources          .claw/settings.json, .claw/settings.local.json".to_string(),
+        format!("  Usage            {MCP_USAGE_SLASH}"),
+        format!("  Direct CLI       {MCP_USAGE_CLI}"),
+        format!("  Add              {MCP_ADD_USAGE}"),
+        format!("  Add JSON         {MCP_ADD_JSON_USAGE}"),
+        format!("  Remove           {MCP_REMOVE_USAGE}"),
+        "  Scopes           local → .claw/settings.local.json (default), project → .mcp.json, user → ~/.claw/settings.json".to_string(),
+        "  Sources          .mcp.json, .claw/settings.json, .claw/settings.local.json".to_string(),
     ];
     if let Some(args) = unexpected {
         lines.push(format!("  Unexpected       {args}"));
@@ -4986,10 +5998,11 @@ fn render_mcp_usage(unexpected: Option<&str>) -> String {
 fn render_mcp_missing_argument_text(action: &str) -> String {
     let hint = match action {
         "show" => "use `claw mcp show <server>` to inspect a server",
+        "get" => "use `claw mcp get <server>` to inspect a server",
         _ => "provide the required argument for this MCP action",
     };
     format!(
-        "MCP\n  Error            missing argument for '{action}'\n  Hint             {hint}\n  Usage            /mcp [list|show <server>|help]"
+        "MCP\n  Error            missing argument for '{action}'\n  Hint             {hint}\n  Usage            /mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"
     )
 }
 
@@ -4999,9 +6012,13 @@ fn render_mcp_missing_argument_json(action: &str) -> Value {
             "mcp show requires a server name",
             "Usage: claw mcp show <server>",
         ),
+        "get" => (
+            "mcp get requires a server name",
+            "Usage: claw mcp get <server>",
+        ),
         _ => (
             "mcp action requires an argument",
-            "Usage: claw mcp [list|show <server>|help]",
+            "Usage: claw mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
         ),
     };
     json!({
@@ -5013,9 +6030,9 @@ fn render_mcp_missing_argument_json(action: &str) -> Value {
         "message": message,
         "hint": hint,
         "usage": {
-            "slash_command": "/mcp [list|show <server>|help]",
-            "direct_cli": "claw mcp [list|show <server>|help]",
-            "sources": [".claw/settings.json", ".claw/settings.local.json"],
+            "slash_command": "/mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
+            "direct_cli": "claw mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
+            "sources": [".mcp.json", ".claw/settings.json", ".claw/settings.local.json"],
         },
         "unexpected": Value::Null,
     })
@@ -5031,7 +6048,7 @@ fn render_mcp_usage_json(unexpected: Option<&str>) -> Value {
     // #774: add hint field so unknown_mcp_action errors have non-null hint parity
     // with agents/plugins unknown-subcommand envelopes.
     let hint: Value = if unexpected.is_some() {
-        json!("Use: list, show <server>, or help")
+        json!("Use: list, show <server>, get <server>, add, add-json, remove, or help")
     } else {
         Value::Null
     };
@@ -5043,9 +6060,9 @@ fn render_mcp_usage_json(unexpected: Option<&str>) -> Value {
         "error_kind": error_kind,
         "hint": hint,
         "usage": {
-            "slash_command": "/mcp [list|show <server>|help]",
-            "direct_cli": "claw mcp [list|show <server>|help]",
-            "sources": [".claw.json", ".claw/settings.json", ".claw/settings.local.json"],
+            "slash_command": "/mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
+            "direct_cli": "claw mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]",
+            "sources": [".claw.json", ".mcp.json", ".claw/settings.json", ".claw/settings.local.json"],
         },
         "unexpected": unexpected,
     })
@@ -5947,6 +6964,224 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tokenizer_honors_quoted_values() {
+        assert_eq!(
+            crate::tokenize_mcp_args(r#"--header "Authorization: Bearer tok" name"#),
+            vec!["--header", "Authorization: Bearer tok", "name"]
+        );
+        assert_eq!(
+            crate::tokenize_mcp_args("add 'b c' d"),
+            vec!["add", "b c", "d"]
+        );
+        // Re-quoted argv tokens unescape embedded double quotes.
+        assert_eq!(
+            crate::tokenize_mcp_args(r#""{\"a\": 1}""#),
+            vec![r#"{"a": 1}"#]
+        );
+    }
+
+    #[test]
+    fn mcp_add_and_remove_manage_scope_files() {
+        let _guard = env_guard();
+        let root = temp_dir("mcp-add-remove");
+        let cwd = root.join("proj");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(&cwd).expect("proj dir");
+        fs::create_dir_all(&home).expect("home dir");
+        std::env::set_var("CLAW_CONFIG_HOME", &home);
+
+        // Remote add at project scope writes the shared .mcp.json, keeping the
+        // quoted header value as one token.
+        let add = crate::handle_mcp_slash_command_json(
+            Some(
+                r#"add --transport http --scope project github https://api.example.com/mcp --header "Authorization: Bearer tok""#,
+            ),
+            &cwd,
+        )
+        .expect("add should succeed");
+        assert_eq!(add["kind"], "mcp");
+        assert_eq!(add["action"], "add");
+        assert_eq!(add["ok"], true);
+        assert_eq!(add["scope"], "project");
+        assert_eq!(add["transport"], "http");
+        assert_eq!(add["result"], "added");
+        let mcp_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(cwd.join(".mcp.json")).expect("read .mcp.json"),
+        )
+        .expect("parse .mcp.json");
+        assert_eq!(mcp_json["mcpServers"]["github"]["type"], "http");
+        assert_eq!(
+            mcp_json["mcpServers"]["github"]["headers"]["Authorization"],
+            "Bearer tok"
+        );
+
+        // Re-adding the same name reports an update, not a duplicate.
+        let readd = crate::handle_mcp_slash_command_json(
+            Some("add --transport http --scope project github https://api.example.com/v2"),
+            &cwd,
+        )
+        .expect("re-add should succeed");
+        assert_eq!(readd["result"], "updated");
+
+        // Stdio add defaults to local scope; `--` separates the server command.
+        let add_local = crate::handle_mcp_slash_command_json(
+            Some("add --env TOKEN=abc runner -- npx -y my-server --port 8080"),
+            &cwd,
+        )
+        .expect("stdio add should succeed");
+        assert_eq!(add_local["scope"], "local");
+        assert_eq!(add_local["transport"], "stdio");
+        let local: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(cwd.join(".claw").join("settings.local.json"))
+                .expect("read local settings"),
+        )
+        .expect("parse local settings");
+        assert_eq!(local["mcpServers"]["runner"]["command"], "npx");
+        assert_eq!(local["mcpServers"]["runner"]["args"][2], "--port");
+        assert_eq!(local["mcpServers"]["runner"]["env"]["TOKEN"], "abc");
+
+        // Both servers resolve through the loader with their scopes.
+        let list =
+            crate::handle_mcp_slash_command_json(Some("list"), &cwd).expect("list should succeed");
+        assert_eq!(list["valid_count"], 2);
+
+        // `get` is an alias for `show`.
+        let get = crate::handle_mcp_slash_command_json(Some("get runner"), &cwd)
+            .expect("get should succeed");
+        assert_eq!(get["action"], "get");
+        assert_eq!(get["found"], true);
+
+        // Remove without --scope searches local, then project, then user.
+        let remove = crate::handle_mcp_slash_command_json(Some("remove runner"), &cwd)
+            .expect("remove should succeed");
+        assert_eq!(remove["ok"], true);
+        assert_eq!(remove["scope"], "local");
+        assert_eq!(remove["result"], "removed");
+
+        let remove_missing = crate::handle_mcp_slash_command_json(Some("remove ghost"), &cwd)
+            .expect("remove missing should render an error envelope");
+        assert_eq!(remove_missing["ok"], false);
+        assert_eq!(remove_missing["error_kind"], "not_found");
+
+        std::env::remove_var("CLAW_CONFIG_HOME");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn mcp_add_json_validates_and_normalizes_definitions() {
+        let _guard = env_guard();
+        let root = temp_dir("mcp-add-json");
+        let cwd = root.join("proj");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(&cwd).expect("proj dir");
+        fs::create_dir_all(&home).expect("home dir");
+        std::env::set_var("CLAW_CONFIG_HOME", &home);
+
+        // `streamable-http` (the MCP spec alias) is normalized to `http`, and
+        // --scope user writes the user settings file.
+        let add = crate::handle_mcp_slash_command_json(
+            Some(
+                r#"add-json --scope user weather '{"type":"streamable-http","url":"https://api.weather.com/mcp"}'"#,
+            ),
+            &cwd,
+        )
+        .expect("add-json should succeed");
+        assert_eq!(add["ok"], true);
+        assert_eq!(add["action"], "add-json");
+        assert_eq!(add["scope"], "user");
+        assert_eq!(add["transport"], "http");
+        let user: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(home.join("settings.json")).expect("read user settings"),
+        )
+        .expect("parse user settings");
+        assert_eq!(user["mcpServers"]["weather"]["type"], "http");
+
+        // Definitions that aren't valid JSON objects produce typed errors.
+        let bad_json = crate::handle_mcp_slash_command_json(Some("add-json broken {nope"), &cwd)
+            .expect("bad JSON should render an error envelope");
+        assert_eq!(bad_json["ok"], false);
+        assert_eq!(bad_json["error_kind"], "invalid_json");
+
+        let missing_url =
+            crate::handle_mcp_slash_command_json(Some(r#"add-json nourl {"type":"http"}"#), &cwd)
+                .expect("missing url should render an error envelope");
+        assert_eq!(missing_url["ok"], false);
+        assert_eq!(missing_url["error_kind"], "invalid_json");
+
+        std::env::remove_var("CLAW_CONFIG_HOME");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn mcp_add_rejects_invalid_arguments_with_typed_errors() {
+        let root = temp_dir("mcp-add-invalid");
+        let cwd = root.join("proj");
+        fs::create_dir_all(&cwd).expect("proj dir");
+
+        let bad_name =
+            crate::handle_mcp_slash_command_json(Some("add bad/name https://x.test/mcp"), &cwd)
+                .expect("bad name should render an error envelope");
+        assert_eq!(bad_name["ok"], false);
+        assert_eq!(bad_name["error_kind"], "invalid_argument");
+
+        let bad_scope =
+            crate::handle_mcp_slash_command_json(Some("add --scope galaxy srv cmd"), &cwd)
+                .expect("bad scope should render an error envelope");
+        assert_eq!(bad_scope["error_kind"], "invalid_flag_value");
+
+        let bad_transport =
+            crate::handle_mcp_slash_command_json(Some("add --transport carrier srv cmd"), &cwd)
+                .expect("bad transport should render an error envelope");
+        assert_eq!(bad_transport["error_kind"], "invalid_flag_value");
+
+        let header_on_stdio =
+            crate::handle_mcp_slash_command_json(Some(r#"add srv --header "A: b" -- cmd"#), &cwd)
+                .expect("header on stdio should render an error envelope");
+        assert_eq!(header_on_stdio["error_kind"], "invalid_arguments");
+
+        let env_on_remote = crate::handle_mcp_slash_command_json(
+            Some("add --transport http --env A=b srv https://x.test/mcp"),
+            &cwd,
+        )
+        .expect("env on remote should render an error envelope");
+        assert_eq!(env_on_remote["error_kind"], "invalid_arguments");
+
+        // None of the failures may create config files.
+        assert!(!cwd.join(".mcp.json").exists());
+        assert!(!cwd.join(".claw").join("settings.local.json").exists());
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn parse_mcp_mutation_slash_commands_preserve_remainder() {
+        let parsed = validate_slash_command_input(
+            r#"/mcp add --transport http gh https://x.test/mcp --header "A: b c""#,
+        )
+        .expect("mutation command should parse")
+        .expect("input is a slash command");
+        match parsed {
+            SlashCommand::Mcp { action, target } => {
+                assert_eq!(action.as_deref(), Some("add"));
+                assert_eq!(
+                    target.as_deref(),
+                    Some(r#"--transport http gh https://x.test/mcp --header "A: b c""#)
+                );
+            }
+            other => panic!("expected /mcp command, got {other:?}"),
+        }
+
+        let add_error = parse_error_message("/mcp add");
+        assert!(add_error.contains("mcp add requires a server name and target."));
+        let add_json_error = parse_error_message("/mcp add-json");
+        assert!(add_json_error.contains("requires a server name and a JSON definition"));
+        let remove_error = parse_error_message("/mcp remove");
+        assert!(remove_error.contains("mcp remove requires a server name."));
+        let get_error = parse_error_message("/mcp get");
+        assert!(get_error.contains("mcp get requires a server name."));
+    }
+
+    #[test]
     fn rejects_invalid_mcp_arguments() {
         let show_error = parse_error_message("/mcp show alpha beta");
         assert!(show_error.contains("Unexpected arguments for /mcp show."));
@@ -5954,8 +7189,8 @@ mod tests {
 
         let action_error = parse_error_message("/mcp inspect alpha");
         assert!(action_error
-            .contains("Unknown /mcp action 'inspect'. Use list, show <server>, or help."));
-        assert!(action_error.contains("  Usage            /mcp [list|show <server>|help]"));
+            .contains("Unknown /mcp action 'inspect'. Use list, show <server>, get <server>, add, add-json, remove, or help."));
+        assert!(action_error.contains("  Usage            /mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"));
     }
 
     #[test]
@@ -5992,7 +7227,7 @@ mod tests {
         assert!(help.contains("/cost"));
         assert!(help.contains("/resume <session-path>"));
         assert!(help.contains("/config [env|hooks|model|plugins]"));
-        assert!(help.contains("/mcp [list|show <server>|help]"));
+        assert!(help.contains("/mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"));
         assert!(help.contains("/memory"));
         assert!(help.contains("/init"));
         assert!(help.contains("/diff"));
@@ -6758,8 +7993,8 @@ mod tests {
         let cwd = temp_dir("mcp-usage");
 
         let help = super::handle_mcp_slash_command(Some("help"), &cwd).expect("mcp help");
-        assert!(help.contains("Usage            /mcp [list|show <server>|help]"));
-        assert!(help.contains("Direct CLI       claw mcp [list|show <server>|help]"));
+        assert!(help.contains("Usage            /mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"));
+        assert!(help.contains("Direct CLI       claw mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"));
 
         let unexpected =
             super::handle_mcp_slash_command(Some("show alpha beta"), &cwd).expect("mcp usage");
@@ -6767,12 +8002,12 @@ mod tests {
 
         let nested_help =
             super::handle_mcp_slash_command(Some("show --help"), &cwd).expect("mcp help");
-        assert!(nested_help.contains("Usage            /mcp [list|show <server>|help]"));
+        assert!(nested_help.contains("Usage            /mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"));
         assert!(nested_help.contains("Unexpected       show"));
 
         let unknown_help =
             super::handle_mcp_slash_command(Some("inspect --help"), &cwd).expect("mcp usage");
-        assert!(unknown_help.contains("Usage            /mcp [list|show <server>|help]"));
+        assert!(unknown_help.contains("Usage            /mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"));
         assert!(unknown_help.contains("Unexpected       inspect"));
 
         let _ = fs::remove_dir_all(cwd);

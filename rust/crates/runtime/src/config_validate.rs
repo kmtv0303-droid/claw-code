@@ -559,6 +559,25 @@ pub fn validate_config_file(
     result
 }
 
+/// Fields honored at the top level of a shared project `.mcp.json` file.
+/// The file only carries MCP server definitions; any other key is ignored
+/// with a warning so a stray `model`/`env` in the team-shared file can't
+/// silently change unrelated runtime behavior.
+const MCP_ONLY_TOP_LEVEL_FIELDS: &[FieldSpec] = &[FieldSpec {
+    name: "mcpServers",
+    expected: FieldType::Object,
+}];
+
+/// Validate a parsed project `.mcp.json` file, where only `mcpServers` is honored.
+pub fn validate_mcp_only_config_file(
+    object: &BTreeMap<String, JsonValue>,
+    source: &str,
+    file_path: &Path,
+) -> ValidationResult {
+    let path_display = file_path.display().to_string();
+    validate_object_keys(object, MCP_ONLY_TOP_LEVEL_FIELDS, "", source, &path_display)
+}
+
 /// Check whether a file path uses an unsupported config format (e.g. TOML).
 pub fn check_unsupported_format(file_path: &Path) -> Result<(), ConfigError> {
     if let Some(ext) = file_path.extension().and_then(|e| e.to_str()) {

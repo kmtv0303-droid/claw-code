@@ -1890,6 +1890,130 @@ fn mcp_json_reports_required_optional_and_redacts_secret_values() {
 }
 
 #[test]
+fn mcp_add_get_remove_manage_scope_config_files() {
+    let root = unique_temp_dir("mcp-add-get-remove");
+    let config_home = root.join("config-home");
+    let home = root.join("home");
+    fs::create_dir_all(&root).expect("workspace should exist");
+    fs::create_dir_all(&config_home).expect("config home should exist");
+    fs::create_dir_all(&home).expect("home should exist");
+    let envs = [
+        (
+            "CLAW_CONFIG_HOME",
+            config_home.to_str().expect("config home"),
+        ),
+        ("HOME", home.to_str().expect("home")),
+    ];
+
+    // add: remote http server at project scope writes the shared .mcp.json,
+    // keeping the quoted header value intact through argv.
+    let add = assert_json_command_with_env(
+        &root,
+        &[
+            "--output-format",
+            "json",
+            "mcp",
+            "add",
+            "--transport",
+            "http",
+            "--scope",
+            "project",
+            "github",
+            "https://api.example.test/mcp",
+            "--header",
+            "Authorization: Bearer contract-token",
+        ],
+        &envs,
+    );
+    assert_eq!(add["kind"], "mcp");
+    assert_eq!(add["action"], "add");
+    assert_eq!(add["ok"], true);
+    assert_eq!(add["scope"], "project");
+    assert_eq!(add["transport"], "http");
+    assert_eq!(add["result"], "added");
+    let mcp_json: Value = serde_json::from_str(
+        &fs::read_to_string(root.join(".mcp.json")).expect(".mcp.json should exist"),
+    )
+    .expect(".mcp.json should be valid json");
+    assert_eq!(mcp_json["mcpServers"]["github"]["type"], "http");
+    assert_eq!(
+        mcp_json["mcpServers"]["github"]["headers"]["Authorization"],
+        "Bearer contract-token"
+    );
+
+    // add: stdio server via `--` defaults to local scope.
+    let add_stdio = assert_json_command_with_env(
+        &root,
+        &[
+            "--output-format",
+            "json",
+            "mcp",
+            "add",
+            "runner",
+            "--",
+            "npx",
+            "-y",
+            "my-server",
+            "--port",
+            "8080",
+        ],
+        &envs,
+    );
+    assert_eq!(add_stdio["scope"], "local");
+    assert_eq!(add_stdio["transport"], "stdio");
+    let local_json: Value = serde_json::from_str(
+        &fs::read_to_string(root.join(".claw").join("settings.local.json"))
+            .expect("local settings should exist"),
+    )
+    .expect("local settings should be valid json");
+    assert_eq!(local_json["mcpServers"]["runner"]["command"], "npx");
+    assert_eq!(local_json["mcpServers"]["runner"]["args"][3], "8080");
+
+    // Both servers load through the standard config chain.
+    let list = assert_json_command_with_env(&root, &["--output-format", "json", "mcp"], &envs);
+    assert_eq!(list["valid_count"], 2);
+    let servers = list["servers"].as_array().expect("servers array");
+    let github = servers
+        .iter()
+        .find(|server| server["name"] == "github")
+        .expect("github server should be listed");
+    assert_eq!(github["scope"]["id"], "project");
+
+    // get: docs-parity alias for show.
+    let get = assert_json_command_with_env(
+        &root,
+        &["--output-format", "json", "mcp", "get", "github"],
+        &envs,
+    );
+    assert_eq!(get["action"], "get");
+    assert_eq!(get["found"], true);
+
+    // remove: without --scope, scopes are searched local → project → user.
+    let remove = assert_json_command_with_env(
+        &root,
+        &["--output-format", "json", "mcp", "remove", "github"],
+        &envs,
+    );
+    assert_eq!(remove["ok"], true);
+    assert_eq!(remove["scope"], "project");
+    assert_eq!(remove["result"], "removed");
+
+    // Removing an unknown server is a typed error with exit code 1.
+    let missing = run_claw(
+        &root,
+        &["--output-format", "json", "mcp", "remove", "ghost"],
+        &envs,
+    );
+    assert!(
+        !missing.status.success(),
+        "mcp remove ghost should exit non-zero"
+    );
+    let missing_json: Value =
+        serde_json::from_slice(&missing.stdout).expect("remove error should emit JSON");
+    assert_eq!(missing_json["error_kind"], "not_found");
+}
+
+#[test]
 fn mcp_degraded_config_and_failed_usage_are_distinct_json_contracts() {
     let root = unique_temp_dir("mcp-degraded-vs-failed");
     let workspace = root.join("workspace");
