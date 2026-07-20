@@ -595,6 +595,23 @@ claw mcp remove github
 
 Scopes follow the documented Claude Code model: `local` (default, private to this checkout), `project` (shared via `.mcp.json`), and `user` (all projects on this machine). MCP string values support `${VAR}` and `${VAR:-default}` environment expansion in `command`, `args`, `env`, `url`, and `headers`.
 
+### Transports that connect at runtime
+
+At session start the runtime connects each configured server, runs the MCP `initialize`
+handshake, discovers its tools, and exposes them to the model (with shutdown on exit).
+Two transports connect today:
+
+- **`stdio`** — spawns the configured `command`/`args` (with `env`).
+- **`http`** (streamable-HTTP) — POSTs JSON-RPC to the server `url`, sending the configured
+  static `headers` and the server-issued `Mcp-Session-Id`, and accepts both `application/json`
+  and `text/event-stream` replies. This is what `claw mcp add --transport http` /
+  `add-json` (including the `streamable-http` alias) configure.
+
+Other transports (`sse`, `ws`, `sdk`, `managed-proxy`) and OAuth / `headersHelper`
+authentication are parsed and listed by `claw mcp` but reported as unsupported at startup
+rather than connected. Outbound HTTP honours the standard `HTTP_PROXY` / `HTTPS_PROXY` /
+`NO_PROXY` environment variables and the environment CA bundle (`SSL_CERT_FILE`).
+
 ## MCP server validation
 
 `claw mcp --output-format json` loads valid `mcpServers` entries even when sibling entries are malformed. The JSON list envelope distinguishes the total configured entries from the valid and invalid subsets:

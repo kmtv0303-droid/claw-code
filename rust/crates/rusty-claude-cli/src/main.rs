@@ -19314,12 +19314,16 @@ UU conflicted.rs",
         let workspace = temp_dir();
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
+        // `http` now connects at startup, so this test exercises the
+        // still-unsupported `ws` transport to validate structural surfacing of
+        // unsupported servers without attempting any network I/O.
         fs::write(
             config_home.join("settings.json"),
             r#"{
               "mcpServers": {
                 "remote": {
-                  "url": "https://example.test/mcp"
+                  "type": "ws",
+                  "url": "wss://example.test/mcp"
                 }
               }
             }"#,
@@ -19353,7 +19357,7 @@ UU conflicted.rs",
         );
         assert_eq!(
             search_json["mcp_degraded"]["failed_servers"][0]["error"]["context"]["transport"],
-            "http"
+            "ws"
         );
 
         let _ = fs::remove_dir_all(config_home);

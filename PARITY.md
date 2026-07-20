@@ -119,7 +119,7 @@ Canonical scenario map: `rust/mock_parity_scenarios.json`
 - **Merge commit:** `cc0f92e` — `Merge jobdori/mcp-lifecycle: McpToolRegistry lifecycle bridge for all MCP tools`
 - **Evidence:** `rust/crates/runtime/src/mcp_tool_bridge.rs` is **406 LOC** and tracks server connection status, resource listing, resource reads, tool listing, tool dispatch acknowledgements, auth state, and disconnects.
 - **Wiring:** `rust/crates/tools/src/lib.rs` routes `ListMcpResources`, `ReadMcpResource`, `McpAuth`, and `MCP` into `global_mcp_registry()` handlers.
-- **Scope:** this lane replaces pure stub responses with a registry bridge on `main`; end-to-end MCP connection population and broader transport/runtime depth still depend on the wider MCP runtime (`mcp_stdio.rs`, `mcp_client.rs`, `mcp.rs`).
+- **Scope:** this lane added the `mcp_tool_bridge.rs` registry surface. The live end-to-end MCP lifecycle actually runs through `McpServerManager` (`mcp_stdio.rs`) wired into CLI startup (`RuntimeMcpState`), which spawns/connects configured servers, runs the `initialize` handshake, discovers tools, routes invocations, and shuts down on drop. **stdio** and **streamable-HTTP (`type: "http"`)** servers now connect end-to-end; `McpHttpConnection` (`mcp_http.rs`) speaks JSON-RPC over HTTP with `application/json` and `text/event-stream` replies plus static `headers` and `Mcp-Session-Id`. Residual transports (deprecated `sse`, `ws`, in-process `sdk`, `managed-proxy`) and OAuth / `headersHelper` execution remain unsupported.
 
 ### Lane 8 — LSP client
 
@@ -172,7 +172,7 @@ Canonical scenario map: `rust/mock_parity_scenarios.json`
 
 ## Still open
 
-- [ ] End-to-end MCP runtime lifecycle beyond the registry bridge now on `main`
+- [~] End-to-end MCP runtime lifecycle beyond the registry bridge — **stdio and streamable-HTTP** now connect end-to-end via `McpServerManager` + `RuntimeMcpState` (spawn/connect → initialize → tool/resource discovery → invocation → shutdown). Residual: `sse`/`ws`/`sdk`/`managed-proxy` transports and OAuth/`headersHelper`.
 - [x] Output truncation (large stdout/file content)
 - [x] Session compaction behavior matching
   - auto_compaction threshold from env

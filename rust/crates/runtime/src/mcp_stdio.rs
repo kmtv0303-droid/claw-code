@@ -13,7 +13,10 @@ use tokio::time::timeout;
 
 use crate::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
 use crate::mcp::mcp_tool_name;
-use crate::mcp_client::{McpClientBootstrap, McpClientTransport, McpStdioTransport};
+use crate::mcp_client::{
+    McpClientBootstrap, McpClientTransport, McpStdioTransport, DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS,
+};
+use crate::mcp_http::McpHttpConnection;
 use crate::mcp_lifecycle_hardened::{
     McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
 };
@@ -468,7 +471,7 @@ struct ToolRoute {
 #[derive(Debug)]
 struct ManagedMcpServer {
     bootstrap: McpClientBootstrap,
-    process: Option<McpStdioProcess>,
+    connection: Option<McpConnection>,
     initialized: bool,
     required: bool,
 }
@@ -477,7 +480,7 @@ impl ManagedMcpServer {
     fn new(bootstrap: McpClientBootstrap, required: bool) -> Self {
         Self {
             bootstrap,
-            process: None,
+            connection: None,
             initialized: false,
             required,
         }
@@ -504,7 +507,13 @@ impl McpServerManager {
         let mut unsupported_servers = Vec::new();
 
         for (server_name, server_config) in servers {
-            if server_config.transport() == McpTransport::Stdio {
+            // Stdio and streamable-HTTP servers are connected by the manager;
+            // the remaining transports (deprecated SSE, WebSocket, in-process
+            // SDK, managed proxy) are surfaced as unsupported for now.
+            if matches!(
+                server_config.transport(),
+                McpTransport::Stdio | McpTransport::Http
+            ) {
                 let bootstrap = McpClientBootstrap::from_scoped_config(server_name, server_config);
                 managed_servers.insert(
                     server_name.clone(),
@@ -658,31 +667,30 @@ impl McpServerManager {
 
         self.ensure_server_ready(&route.server_name).await?;
         let request_id = self.take_request_id();
-        let response =
-            {
-                let server = self.server_mut(&route.server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
-                    McpServerManagerError::InvalidResponse {
-                        server_name: route.server_name.clone(),
-                        method: "tools/call",
-                        details: "server process missing after initialization".to_string(),
-                    }
-                })?;
-                Self::run_process_request(
-                    &route.server_name,
-                    "tools/call",
-                    timeout_ms,
-                    process.call_tool(
-                        request_id,
-                        McpToolCallParams {
-                            name: route.raw_name,
-                            arguments,
-                            meta: None,
-                        },
-                    ),
-                )
-                .await
-            };
+        let response = {
+            let server = self.server_mut(&route.server_name)?;
+            let connection = server.connection.as_mut().ok_or_else(|| {
+                McpServerManagerError::InvalidResponse {
+                    server_name: route.server_name.clone(),
+                    method: "tools/call",
+                    details: "server connection missing after initialization".to_string(),
+                }
+            })?;
+            Self::run_process_request(
+                &route.server_name,
+                "tools/call",
+                timeout_ms,
+                connection.call_tool(
+                    request_id,
+                    McpToolCallParams {
+                        name: route.raw_name,
+                        arguments,
+                        meta: None,
+                    },
+                ),
+            )
+            .await
+        };
 
         if let Err(error) = &response {
             if Self::should_reset_server(error) {
@@ -744,10 +752,10 @@ impl McpServerManager {
         let server_names = self.servers.keys().cloned().collect::<Vec<_>>();
         for server_name in server_names {
             let server = self.server_mut(&server_name)?;
-            if let Some(process) = server.process.as_mut() {
-                process.shutdown().await?;
+            if let Some(connection) = server.connection.as_mut() {
+                connection.shutdown().await?;
             }
-            server.process = None;
+            server.connection = None;
             server.initialized = false;
         }
         Ok(())
@@ -784,18 +792,19 @@ impl McpServerManager {
                 })?;
         match &server.bootstrap.transport {
             McpClientTransport::Stdio(transport) => Ok(transport.resolved_tool_call_timeout_ms()),
+            McpClientTransport::Http(_) => Ok(DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS),
             other => Err(McpServerManagerError::InvalidResponse {
                 server_name: server_name.to_string(),
                 method: "tools/call",
-                details: format!("unsupported MCP transport for stdio manager: {other:?}"),
+                details: format!("unsupported MCP transport for manager: {other:?}"),
             }),
         }
     }
 
     fn server_process_exited(&mut self, server_name: &str) -> Result<bool, McpServerManagerError> {
         let server = self.server_mut(server_name)?;
-        match server.process.as_mut() {
-            Some(process) => Ok(process.has_exited()?),
+        match server.connection.as_mut() {
+            Some(connection) => Ok(connection.has_exited()?),
             None => Ok(false),
         }
     }
@@ -835,18 +844,18 @@ impl McpServerManager {
             let request_id = self.take_request_id();
             let response = {
                 let server = self.server_mut(server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
+                let connection = server.connection.as_mut().ok_or_else(|| {
                     McpServerManagerError::InvalidResponse {
                         server_name: server_name.to_string(),
                         method: "tools/list",
-                        details: "server process missing after initialization".to_string(),
+                        details: "server connection missing after initialization".to_string(),
                     }
                 })?;
                 Self::run_process_request(
                     server_name,
                     "tools/list",
                     MCP_LIST_TOOLS_TIMEOUT_MS,
-                    process.list_tools(
+                    connection.list_tools(
                         request_id,
                         Some(McpListToolsParams {
                             cursor: cursor.clone(),
@@ -903,18 +912,18 @@ impl McpServerManager {
             let request_id = self.take_request_id();
             let response = {
                 let server = self.server_mut(server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
+                let connection = server.connection.as_mut().ok_or_else(|| {
                     McpServerManagerError::InvalidResponse {
                         server_name: server_name.to_string(),
                         method: "resources/list",
-                        details: "server process missing after initialization".to_string(),
+                        details: "server connection missing after initialization".to_string(),
                     }
                 })?;
                 Self::run_process_request(
                     server_name,
                     "resources/list",
                     MCP_LIST_TOOLS_TIMEOUT_MS,
-                    process.list_resources(
+                    connection.list_resources(
                         request_id,
                         Some(McpListResourcesParams {
                             cursor: cursor.clone(),
@@ -962,29 +971,28 @@ impl McpServerManager {
         self.ensure_server_ready(server_name).await?;
 
         let request_id = self.take_request_id();
-        let response =
-            {
-                let server = self.server_mut(server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
-                    McpServerManagerError::InvalidResponse {
-                        server_name: server_name.to_string(),
-                        method: "resources/read",
-                        details: "server process missing after initialization".to_string(),
-                    }
-                })?;
-                Self::run_process_request(
-                    server_name,
-                    "resources/read",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
-                    process.read_resource(
-                        request_id,
-                        McpReadResourceParams {
-                            uri: uri.to_string(),
-                        },
-                    ),
-                )
-                .await?
-            };
+        let response = {
+            let server = self.server_mut(server_name)?;
+            let connection = server.connection.as_mut().ok_or_else(|| {
+                McpServerManagerError::InvalidResponse {
+                    server_name: server_name.to_string(),
+                    method: "resources/read",
+                    details: "server connection missing after initialization".to_string(),
+                }
+            })?;
+            Self::run_process_request(
+                server_name,
+                "resources/read",
+                MCP_LIST_TOOLS_TIMEOUT_MS,
+                connection.read_resource(
+                    request_id,
+                    McpReadResourceParams {
+                        uri: uri.to_string(),
+                    },
+                ),
+            )
+            .await?
+        };
 
         if let Some(error) = response.error {
             return Err(McpServerManagerError::JsonRpc {
@@ -1004,14 +1012,14 @@ impl McpServerManager {
     }
 
     async fn reset_server(&mut self, server_name: &str) -> Result<(), McpServerManagerError> {
-        let mut process = {
+        let mut connection = {
             let server = self.server_mut(server_name)?;
             server.initialized = false;
-            server.process.take()
+            server.connection.take()
         };
 
-        if let Some(process) = process.as_mut() {
-            let _ = process.shutdown().await;
+        if let Some(connection) = connection.as_mut() {
+            let _ = connection.shutdown().await;
         }
 
         Ok(())
@@ -1077,14 +1085,14 @@ impl McpServerManager {
             let needs_spawn = self
                 .servers
                 .get(server_name)
-                .map(|server| server.process.is_none())
+                .map(|server| server.connection.is_none())
                 .ok_or_else(|| McpServerManagerError::UnknownServer {
                     server_name: server_name.to_string(),
                 })?;
 
             if needs_spawn {
                 let server = self.server_mut(server_name)?;
-                server.process = Some(spawn_mcp_stdio_process(&server.bootstrap)?);
+                server.connection = Some(connect_mcp_connection(&server.bootstrap)?);
                 server.initialized = false;
             }
 
@@ -1103,18 +1111,18 @@ impl McpServerManager {
             let request_id = self.take_request_id();
             let response = {
                 let server = self.server_mut(server_name)?;
-                let process = server.process.as_mut().ok_or_else(|| {
+                let connection = server.connection.as_mut().ok_or_else(|| {
                     McpServerManagerError::InvalidResponse {
                         server_name: server_name.to_string(),
                         method: "initialize",
-                        details: "server process missing before initialize".to_string(),
+                        details: "server connection missing before initialize".to_string(),
                     }
                 })?;
                 Self::run_process_request(
                     server_name,
                     "initialize",
                     MCP_INITIALIZE_TIMEOUT_MS,
-                    process.initialize(request_id, default_initialize_params()),
+                    connection.initialize(request_id, default_initialize_params()),
                 )
                 .await
             };
@@ -1155,6 +1163,86 @@ impl McpServerManager {
             let server = self.server_mut(server_name)?;
             server.initialized = true;
             return Ok(());
+        }
+    }
+}
+
+/// A live connection to a single MCP server. Both variants expose the same
+/// typed JSON-RPC request surface so [`McpServerManager`] drives stdio and HTTP
+/// servers through identical code paths.
+#[derive(Debug)]
+pub enum McpConnection {
+    Stdio(McpStdioProcess),
+    Http(McpHttpConnection),
+}
+
+impl McpConnection {
+    pub async fn initialize(
+        &mut self,
+        id: JsonRpcId,
+        params: McpInitializeParams,
+    ) -> io::Result<JsonRpcResponse<McpInitializeResult>> {
+        match self {
+            Self::Stdio(process) => process.initialize(id, params).await,
+            Self::Http(connection) => connection.initialize(id, params).await,
+        }
+    }
+
+    pub async fn list_tools(
+        &mut self,
+        id: JsonRpcId,
+        params: Option<McpListToolsParams>,
+    ) -> io::Result<JsonRpcResponse<McpListToolsResult>> {
+        match self {
+            Self::Stdio(process) => process.list_tools(id, params).await,
+            Self::Http(connection) => connection.list_tools(id, params).await,
+        }
+    }
+
+    pub async fn call_tool(
+        &mut self,
+        id: JsonRpcId,
+        params: McpToolCallParams,
+    ) -> io::Result<JsonRpcResponse<McpToolCallResult>> {
+        match self {
+            Self::Stdio(process) => process.call_tool(id, params).await,
+            Self::Http(connection) => connection.call_tool(id, params).await,
+        }
+    }
+
+    pub async fn list_resources(
+        &mut self,
+        id: JsonRpcId,
+        params: Option<McpListResourcesParams>,
+    ) -> io::Result<JsonRpcResponse<McpListResourcesResult>> {
+        match self {
+            Self::Stdio(process) => process.list_resources(id, params).await,
+            Self::Http(connection) => connection.list_resources(id, params).await,
+        }
+    }
+
+    pub async fn read_resource(
+        &mut self,
+        id: JsonRpcId,
+        params: McpReadResourceParams,
+    ) -> io::Result<JsonRpcResponse<McpReadResourceResult>> {
+        match self {
+            Self::Stdio(process) => process.read_resource(id, params).await,
+            Self::Http(connection) => connection.read_resource(id, params).await,
+        }
+    }
+
+    pub fn has_exited(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Stdio(process) => process.has_exited(),
+            Self::Http(connection) => connection.has_exited(),
+        }
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stdio(process) => process.shutdown().await,
+            Self::Http(connection) => connection.shutdown().await,
         }
     }
 }
@@ -1395,6 +1483,27 @@ pub fn spawn_mcp_stdio_process(bootstrap: &McpClientBootstrap) -> io::Result<Mcp
             io::ErrorKind::InvalidInput,
             format!(
                 "MCP bootstrap transport for {} is not stdio: {other:?}",
+                bootstrap.server_name
+            ),
+        )),
+    }
+}
+
+/// Establish a connection for a managed server, dispatching on its transport.
+/// No JSON-RPC handshake happens here — the manager runs `initialize` next,
+/// mirroring how the stdio path spawns then initializes.
+fn connect_mcp_connection(bootstrap: &McpClientBootstrap) -> io::Result<McpConnection> {
+    match &bootstrap.transport {
+        McpClientTransport::Stdio(transport) => {
+            Ok(McpConnection::Stdio(McpStdioProcess::spawn(transport)?))
+        }
+        McpClientTransport::Http(transport) => {
+            Ok(McpConnection::Http(McpHttpConnection::connect(transport)?))
+        }
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "MCP bootstrap transport for {} is not connectable by McpServerManager: {other:?}",
                 bootstrap.server_name
             ),
         )),
@@ -2808,6 +2917,8 @@ mod tests {
 
     #[test]
     fn manager_records_unsupported_non_stdio_servers_without_panicking() {
+        // http is now a managed transport; sse/ws/sdk/managed-proxy remain
+        // unsupported and are recorded (not connected) without panicking.
         let servers = BTreeMap::from([
             (
                 "http".to_string(),
@@ -2835,7 +2946,7 @@ mod tests {
             (
                 "ws".to_string(),
                 ScopedMcpServerConfig {
-                    required: false,
+                    required: true,
                     scope: ConfigSource::Local,
                     config: McpServerConfig::Ws(McpWebSocketServerConfig {
                         url: "wss://example.test/mcp".to_string(),
@@ -2847,14 +2958,18 @@ mod tests {
         ]);
 
         let manager = McpServerManager::from_servers(&servers);
-        let unsupported = manager.unsupported_servers();
 
-        assert_eq!(unsupported.len(), 3);
-        assert_eq!(unsupported[0].server_name, "http");
-        assert!(unsupported[0].required);
-        assert_eq!(unsupported[1].server_name, "sdk");
-        assert_eq!(unsupported[2].server_name, "ws");
-        let failed = unsupported_server_failed_server(&unsupported[0]);
+        // http is managed (connectable); sdk + ws remain unsupported.
+        assert!(manager.server_names().contains(&"http".to_string()));
+        let unsupported = manager.unsupported_servers();
+        assert_eq!(unsupported.len(), 2);
+        assert_eq!(unsupported[0].server_name, "sdk");
+        assert_eq!(unsupported[1].server_name, "ws");
+        assert!(!unsupported
+            .iter()
+            .any(|server| server.server_name == "http"));
+
+        let failed = unsupported_server_failed_server(&unsupported[1]);
         assert_eq!(failed.phase, McpLifecyclePhase::ServerRegistration);
         assert_eq!(
             failed.error.context.get("required").map(String::as_str),
