@@ -565,11 +565,52 @@ Runtime config is loaded in this order, with later entries overriding earlier on
 
 1. `~/.claw.json`
 2. `~/.config/claw/settings.json`
-3. `<repo>/.claw.json`
-4. `<repo>/.claw/settings.json`
-5. `<repo>/.claw/settings.local.json`
+3. `<repo>/.mcp.json`
+4. `<repo>/.claw.json`
+5. `<repo>/.claw/settings.json`
+6. `<repo>/.claw/settings.local.json`
 
 The list is also the precedence chain: project-local settings override project settings, project settings override the legacy project `.claw.json`, and project files override user files. `claw --output-format json config` includes each discovered file's `precedence_rank`, `wins_for_keys`, and `shadowed_keys` so automation can see which file controls each effective key without reimplementing the merge order.
+
+`<repo>/.mcp.json` is the shared project MCP file (designed to be checked into version control, matching the Claude Code `.mcp.json` contract). Only its `mcpServers` key is honored; any other top-level key is ignored with a warning so the team-shared file cannot change unrelated runtime settings.
+
+## MCP server management
+
+`claw mcp add`, `claw mcp add-json`, and `claw mcp remove` manage `mcpServers` entries directly from the CLI. `claw mcp get <server>` is an alias for `claw mcp show <server>`.
+
+```bash
+# Remote HTTP server at project scope (written to <repo>/.mcp.json)
+claw mcp add --transport http --scope project github https://api.example.com/mcp \
+  --header "Authorization: Bearer $TOKEN"
+
+# Local stdio server (default scope local → .claw/settings.local.json)
+claw mcp add --env API_KEY=secret my-server -- npx -y my-mcp-server --port 8080
+
+# Raw JSON definition at user scope (~/.claw/settings.json or $CLAW_CONFIG_HOME/settings.json)
+claw mcp add-json --scope user weather '{"type":"http","url":"https://api.weather.com/mcp"}'
+
+# Remove (searches local, then project, then user scope unless --scope is given)
+claw mcp remove github
+```
+
+Scopes follow the documented Claude Code model: `local` (default, private to this checkout), `project` (shared via `.mcp.json`), and `user` (all projects on this machine). MCP string values support `${VAR}` and `${VAR:-default}` environment expansion in `command`, `args`, `env`, `url`, and `headers`.
+
+### Transports that connect at runtime
+
+At session start the runtime connects each configured server, runs the MCP `initialize`
+handshake, discovers its tools, and exposes them to the model (with shutdown on exit).
+Two transports connect today:
+
+- **`stdio`** — spawns the configured `command`/`args` (with `env`).
+- **`http`** (streamable-HTTP) — POSTs JSON-RPC to the server `url`, sending the configured
+  static `headers` and the server-issued `Mcp-Session-Id`, and accepts both `application/json`
+  and `text/event-stream` replies. This is what `claw mcp add --transport http` /
+  `add-json` (including the `streamable-http` alias) configure.
+
+Other transports (`sse`, `ws`, `sdk`, `managed-proxy`) and OAuth / `headersHelper`
+authentication are parsed and listed by `claw mcp` but reported as unsupported at startup
+rather than connected. Outbound HTTP honours the standard `HTTP_PROXY` / `HTTPS_PROXY` /
+`NO_PROXY` environment variables and the environment CA bundle (`SSL_CERT_FILE`).
 
 ## MCP server validation
 

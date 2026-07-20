@@ -1059,6 +1059,15 @@ Acceptance:
 - parity harness and runtime tests cover healthy and degraded startup cases
 - broken servers are surfaced as structured failures, not opaque warnings
 
+Progress: the full chain (config load → registration → spawn/connect → initialize
+handshake → tool/resource discovery → invocation → error surfacing → shutdown) is
+wired for **stdio** and **streamable-HTTP (`type: "http"`)** transports via
+`McpServerManager` (`mcp_stdio.rs`) + `McpHttpConnection` (`mcp_http.rs`), driven at
+CLI startup by `RuntimeMcpState`. Healthy and degraded/unreachable startup cases have
+runtime tests; unreachable servers surface as structured `McpFailedServer` entries with
+their lifecycle phase. **Remaining:** the deprecated `sse` transport, `ws`, in-process
+`sdk`, `managed-proxy`, and OAuth / `headersHelper` execution.
+
 ## Immediate Backlog (from current real pain)
 
 Priority order: P0 = blocks CI/green state, P1 = blocks integration wiring, P2 = clawability hardening, P3 = swarm-efficiency improvements.

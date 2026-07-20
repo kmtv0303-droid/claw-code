@@ -447,6 +447,13 @@ impl ConfigLoader {
                 source: ConfigSource::User,
                 path: self.config_home.join("settings.json"),
             },
+            // Shared project MCP file (checked into version control). Listed
+            // before the claw-native project files so personal project
+            // settings override the team-shared server definitions.
+            ConfigEntry {
+                source: ConfigSource::Project,
+                path: self.cwd.join(".mcp.json"),
+            },
             ConfigEntry {
                 source: ConfigSource::Project,
                 path: self.cwd.join(".claw.json"),
@@ -473,19 +480,34 @@ impl ConfigLoader {
             let OptionalConfigFile::Loaded(parsed) = read_optional_json_object(&entry.path)? else {
                 continue;
             };
-            let validation = crate::config_validate::validate_config_file(
-                &parsed.object,
-                &parsed.source,
-                &entry.path,
-            );
+            let mcp_only = is_mcp_only_config_file(&entry.path);
+            let validation = if mcp_only {
+                crate::config_validate::validate_mcp_only_config_file(
+                    &parsed.object,
+                    &parsed.source,
+                    &entry.path,
+                )
+            } else {
+                crate::config_validate::validate_config_file(
+                    &parsed.object,
+                    &parsed.source,
+                    &entry.path,
+                )
+            };
             if !validation.is_ok() {
                 let first_error = &validation.errors[0];
                 return Err(ConfigError::Parse(first_error.to_string()));
             }
             all_warnings.extend(validation.warnings);
-            validate_optional_hooks_config(&parsed.object, &entry.path)?;
+            if !mcp_only {
+                validate_optional_hooks_config(&parsed.object, &entry.path)?;
+            }
             merge_mcp_servers(&mut mcp, entry.source, &parsed.object, &entry.path)?;
-            deep_merge_objects(&mut merged, &parsed.object);
+            if mcp_only {
+                deep_merge_objects(&mut merged, &mcp_only_merge_view(&parsed.object));
+            } else {
+                deep_merge_objects(&mut merged, &parsed.object);
+            }
             loaded_entries.push(entry);
         }
 
@@ -512,19 +534,34 @@ impl ConfigLoader {
             let OptionalConfigFile::Loaded(parsed) = read_optional_json_object(&entry.path)? else {
                 continue;
             };
-            let validation = crate::config_validate::validate_config_file(
-                &parsed.object,
-                &parsed.source,
-                &entry.path,
-            );
+            let mcp_only = is_mcp_only_config_file(&entry.path);
+            let validation = if mcp_only {
+                crate::config_validate::validate_mcp_only_config_file(
+                    &parsed.object,
+                    &parsed.source,
+                    &entry.path,
+                )
+            } else {
+                crate::config_validate::validate_config_file(
+                    &parsed.object,
+                    &parsed.source,
+                    &entry.path,
+                )
+            };
             if !validation.is_ok() {
                 let first_error = &validation.errors[0];
                 return Err(ConfigError::Parse(first_error.to_string()));
             }
             all_warnings.extend(validation.warnings.iter().map(|w| w.to_string()));
-            validate_optional_hooks_config(&parsed.object, &entry.path)?;
+            if !mcp_only {
+                validate_optional_hooks_config(&parsed.object, &entry.path)?;
+            }
             merge_mcp_servers(&mut mcp, entry.source, &parsed.object, &entry.path)?;
-            deep_merge_objects(&mut merged, &parsed.object);
+            if mcp_only {
+                deep_merge_objects(&mut merged, &mcp_only_merge_view(&parsed.object));
+            } else {
+                deep_merge_objects(&mut merged, &parsed.object);
+            }
             loaded_entries.push(entry);
         }
 
@@ -589,11 +626,20 @@ impl ConfigLoader {
                 }
             };
 
-            let validation = crate::config_validate::validate_config_file(
-                &parsed.object,
-                &parsed.source,
-                &entry.path,
-            );
+            let mcp_only = is_mcp_only_config_file(&entry.path);
+            let validation = if mcp_only {
+                crate::config_validate::validate_mcp_only_config_file(
+                    &parsed.object,
+                    &parsed.source,
+                    &entry.path,
+                )
+            } else {
+                crate::config_validate::validate_config_file(
+                    &parsed.object,
+                    &parsed.source,
+                    &entry.path,
+                )
+            };
             if !validation.is_ok() {
                 let detail = validation.errors[0].to_string();
                 load_error.get_or_insert_with(|| detail.clone());
@@ -612,16 +658,18 @@ impl ConfigLoader {
                     .map(|warning| warning.to_string()),
             );
 
-            if let Err(error) = validate_optional_hooks_config(&parsed.object, &entry.path) {
-                let detail = error.to_string();
-                load_error.get_or_insert_with(|| detail.clone());
-                files.push(ConfigFileReport::load_error(
-                    entry,
-                    precedence_rank,
-                    "validation_error",
-                    detail,
-                ));
-                continue;
+            if !mcp_only {
+                if let Err(error) = validate_optional_hooks_config(&parsed.object, &entry.path) {
+                    let detail = error.to_string();
+                    load_error.get_or_insert_with(|| detail.clone());
+                    files.push(ConfigFileReport::load_error(
+                        entry,
+                        precedence_rank,
+                        "validation_error",
+                        detail,
+                    ));
+                    continue;
+                }
             }
 
             if let Err(error) =
@@ -638,8 +686,15 @@ impl ConfigLoader {
                 continue;
             }
 
-            let key_paths = collect_config_key_paths(&parsed.object);
-            deep_merge_objects(&mut merged, &parsed.object);
+            let key_paths;
+            if mcp_only {
+                let merge_view = mcp_only_merge_view(&parsed.object);
+                key_paths = collect_config_key_paths(&merge_view);
+                deep_merge_objects(&mut merged, &merge_view);
+            } else {
+                key_paths = collect_config_key_paths(&parsed.object);
+                deep_merge_objects(&mut merged, &parsed.object);
+            }
             loaded_entries.push(entry.clone());
             files.push(ConfigFileReport::loaded(entry, precedence_rank, key_paths));
         }
@@ -1558,6 +1613,22 @@ fn read_optional_json_object(path: &Path) -> Result<OptionalConfigFile, ConfigEr
     }))
 }
 
+/// Returns true when `path` is a shared project `.mcp.json` file, which only
+/// contributes MCP server definitions (never general runtime settings).
+fn is_mcp_only_config_file(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()) == Some(".mcp.json")
+}
+
+/// Restrict a `.mcp.json` object to the `mcpServers` key before merging, so
+/// ignored top-level keys can't leak into the general runtime settings view.
+fn mcp_only_merge_view(object: &BTreeMap<String, JsonValue>) -> BTreeMap<String, JsonValue> {
+    object
+        .iter()
+        .filter(|(key, _)| key.as_str() == "mcpServers")
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 fn merge_mcp_servers(
     target: &mut McpConfigCollection,
     source: ConfigSource,
@@ -2210,24 +2281,31 @@ fn parse_optional_oauth_config(
 
 /// #92: expand `${VAR}` environment variable references and `~/` home directory
 /// prefix in a config string value. Returns the expanded string.
+/// `${VAR:-default}` falls back to `default` when `VAR` is unset.
 fn expand_config_value(value: &str) -> String {
-    // Expand ${VAR} and $VAR references from the environment
+    // Expand ${VAR} and ${VAR:-default} references from the environment
     let mut result = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '$' {
             if chars.peek() == Some(&'{') {
-                // ${VAR} form
+                // ${VAR} or ${VAR:-default} form
                 chars.next(); // consume '{'
-                let mut var_name = String::new();
+                let mut expr = String::new();
                 for ch in chars.by_ref() {
                     if ch == '}' {
                         break;
                     }
-                    var_name.push(ch);
+                    expr.push(ch);
                 }
-                if let Ok(val) = std::env::var(&var_name) {
+                let (var_name, default) = match expr.split_once(":-") {
+                    Some((name, default)) => (name, Some(default)),
+                    None => (expr.as_str(), None),
+                };
+                if let Ok(val) = std::env::var(var_name) {
                     result.push_str(&val);
+                } else if let Some(default) = default {
+                    result.push_str(default);
                 }
             } else {
                 // Bare $ — pass through
@@ -2247,6 +2325,17 @@ fn expand_config_value(value: &str) -> String {
     result
 }
 
+/// Expand `${VAR}` references in every value of a string map (MCP `env` and
+/// `headers` blocks). Keys pass through untouched.
+fn expand_config_map(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    map.into_iter()
+        .map(|(key, value)| {
+            let expanded = expand_config_value(&value);
+            (key, expanded)
+        })
+        .collect()
+}
+
 fn parse_mcp_server_config(
     server_name: &str,
     value: &JsonValue,
@@ -2264,7 +2353,9 @@ fn parse_mcp_server_config(
                 .iter()
                 .map(|a| expand_config_value(a))
                 .collect(),
-            env: optional_string_map(object, "env", context)?.unwrap_or_default(),
+            env: expand_config_map(
+                optional_string_map(object, "env", context)?.unwrap_or_default(),
+            ),
             tool_call_timeout_ms: optional_u64(object, "toolCallTimeoutMs", context)?,
         })),
         "sse" => Ok(McpServerConfig::Sse(parse_mcp_remote_server_config(
@@ -2276,7 +2367,9 @@ fn parse_mcp_server_config(
         "ws" => Ok(McpServerConfig::Ws(McpWebSocketServerConfig {
             // #92: expand ${VAR} and ~/ in URL
             url: expand_config_value(expect_string(object, "url", context)?),
-            headers: optional_string_map(object, "headers", context)?.unwrap_or_default(),
+            headers: expand_config_map(
+                optional_string_map(object, "headers", context)?.unwrap_or_default(),
+            ),
             headers_helper: optional_string(object, "headersHelper", context)?.map(str::to_string),
         })),
         "sdk" => Ok(McpServerConfig::Sdk(McpSdkServerConfig {
@@ -2308,7 +2401,9 @@ fn parse_mcp_remote_server_config(
     Ok(McpRemoteServerConfig {
         // #92: expand ${VAR} and ~/ in URL
         url: expand_config_value(expect_string(object, "url", context)?),
-        headers: optional_string_map(object, "headers", context)?.unwrap_or_default(),
+        headers: expand_config_map(
+            optional_string_map(object, "headers", context)?.unwrap_or_default(),
+        ),
         headers_helper: optional_string(object, "headersHelper", context)?.map(str::to_string),
         oauth: parse_optional_mcp_oauth_config(object, context)?,
     })
@@ -2584,9 +2679,10 @@ fn deep_merge_objects(
 #[cfg(test)]
 mod tests {
     use super::{
-        deep_merge_objects, parse_permission_mode_label, ConfigFileStatus, ConfigLoader,
-        ConfigSource, McpServerConfig, McpTransport, ResolvedPermissionMode, RuntimeFeatureConfig,
-        RuntimeHookCommand, RuntimeHookConfig, RuntimePluginConfig, CLAW_SETTINGS_SCHEMA_NAME,
+        deep_merge_objects, expand_config_value, parse_permission_mode_label, ConfigFileStatus,
+        ConfigLoader, ConfigSource, McpServerConfig, McpTransport, ResolvedPermissionMode,
+        RuntimeFeatureConfig, RuntimeHookCommand, RuntimeHookConfig, RuntimePluginConfig,
+        CLAW_SETTINGS_SCHEMA_NAME,
     };
     use crate::json::JsonValue;
     use crate::sandbox::FilesystemIsolationMode;
@@ -3212,6 +3308,238 @@ mod tests {
         assert_eq!(oauth.callback_port, Some(54_545));
         assert_eq!(oauth.scopes, vec!["org:read", "user:write"]);
 
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn loads_project_mcp_json_servers_at_project_scope() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::create_dir_all(&cwd).expect("project dir");
+        fs::write(
+            cwd.join(".mcp.json"),
+            r#"{
+              "mcpServers": {
+                "shared-stdio": {
+                  "command": "npx",
+                  "args": ["-y", "shared-mcp-server"]
+                },
+                "shared-remote": {
+                  "type": "http",
+                  "url": "https://mcp.example.test/mcp",
+                  "headers": {"Authorization": "Bearer token"}
+                }
+              }
+            }"#,
+        )
+        .expect("write project .mcp.json");
+
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+
+        let stdio_server = loaded
+            .mcp()
+            .get("shared-stdio")
+            .expect("shared stdio server should exist");
+        assert_eq!(stdio_server.scope, ConfigSource::Project);
+        assert_eq!(stdio_server.transport(), McpTransport::Stdio);
+
+        let remote_server = loaded
+            .mcp()
+            .get("shared-remote")
+            .expect("shared remote server should exist");
+        assert_eq!(remote_server.scope, ConfigSource::Project);
+        assert_eq!(remote_server.transport(), McpTransport::Http);
+
+        // The shared file also feeds the merged settings view under mcpServers.
+        assert!(loaded
+            .get("mcpServers")
+            .and_then(JsonValue::as_object)
+            .expect("mcpServers object")
+            .contains_key("shared-stdio"));
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn mcp_json_ignores_non_mcp_keys_with_warning() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::create_dir_all(&cwd).expect("project dir");
+        fs::write(
+            cwd.join(".mcp.json"),
+            r#"{
+              "model": "opus",
+              "mcpServers": {
+                "shared": {"command": "uvx", "args": ["shared"]}
+              }
+            }"#,
+        )
+        .expect("write project .mcp.json");
+
+        let (loaded, warnings) = ConfigLoader::new(&cwd, &home)
+            .load_collecting_warnings()
+            .expect("config should load");
+
+        // The MCP server loads, but `model` must not leak into runtime settings.
+        assert!(loaded.mcp().get("shared").is_some());
+        assert_eq!(loaded.model(), None);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(".mcp.json") && warning.contains("model")),
+            "expected an unknown-key warning for model in .mcp.json, got: {warnings:?}"
+        );
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn project_and_local_settings_override_mcp_json_servers() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::write(
+            cwd.join(".mcp.json"),
+            r#"{"mcpServers":{
+              "shadowed-by-project": {"command": "uvx", "args": ["from-mcp-json"]},
+              "shadowed-by-local": {"command": "uvx", "args": ["from-mcp-json"]},
+              "only-shared": {"command": "uvx", "args": ["shared"]}
+            }}"#,
+        )
+        .expect("write project .mcp.json");
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            r#"{"mcpServers":{"shadowed-by-project": {"command": "uvx", "args": ["from-project-settings"]}}}"#,
+        )
+        .expect("write project settings");
+        fs::write(
+            cwd.join(".claw").join("settings.local.json"),
+            r#"{"mcpServers":{"shadowed-by-local": {"command": "uvx", "args": ["from-local-settings"]}}}"#,
+        )
+        .expect("write local settings");
+
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+
+        let project_winner = loaded
+            .mcp()
+            .get("shadowed-by-project")
+            .expect("project server should exist");
+        match &project_winner.config {
+            McpServerConfig::Stdio(config) => {
+                assert_eq!(config.args, vec!["from-project-settings".to_string()]);
+            }
+            other => panic!("expected stdio config, got {other:?}"),
+        }
+
+        let local_winner = loaded
+            .mcp()
+            .get("shadowed-by-local")
+            .expect("local server should exist");
+        assert_eq!(local_winner.scope, ConfigSource::Local);
+
+        assert!(loaded.mcp().get("only-shared").is_some());
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn expand_config_value_supports_var_default_fallback() {
+        std::env::set_var("CLAW_TEST_EXPAND_SET_92", "from-env");
+
+        // Set variable wins over the default.
+        assert_eq!(
+            expand_config_value("${CLAW_TEST_EXPAND_SET_92:-fallback}"),
+            "from-env"
+        );
+        // Unset variable falls back to the default.
+        assert_eq!(
+            expand_config_value("${CLAW_TEST_EXPAND_UNSET_92:-fallback}"),
+            "fallback"
+        );
+        // Default may embed the `:` and `/` characters typical of URLs.
+        assert_eq!(
+            expand_config_value("${CLAW_TEST_EXPAND_UNSET_92:-https://api.example.com}/mcp"),
+            "https://api.example.com/mcp"
+        );
+        // Unset variable without a default still expands to empty (#92 behavior).
+        assert_eq!(expand_config_value("${CLAW_TEST_EXPAND_UNSET_92}"), "");
+
+        std::env::remove_var("CLAW_TEST_EXPAND_SET_92");
+    }
+
+    #[test]
+    fn expands_env_references_in_mcp_env_and_headers_values() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::create_dir_all(&cwd).expect("project dir");
+        std::env::set_var("CLAW_TEST_MCP_HEADER_TOKEN_92", "secret-token");
+        fs::write(
+            cwd.join(".mcp.json"),
+            r#"{
+              "mcpServers": {
+                "stdio-env": {
+                  "command": "uvx",
+                  "args": ["server"],
+                  "env": {"API_KEY": "${CLAW_TEST_MCP_HEADER_TOKEN_92}"}
+                },
+                "remote-headers": {
+                  "type": "http",
+                  "url": "${CLAW_TEST_MCP_BASE_URL_92:-https://api.example.com}/mcp",
+                  "headers": {"Authorization": "Bearer ${CLAW_TEST_MCP_HEADER_TOKEN_92}"}
+                }
+              }
+            }"#,
+        )
+        .expect("write project .mcp.json");
+
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+
+        match &loaded
+            .mcp()
+            .get("stdio-env")
+            .expect("stdio server should exist")
+            .config
+        {
+            McpServerConfig::Stdio(config) => {
+                assert_eq!(
+                    config.env.get("API_KEY").map(String::as_str),
+                    Some("secret-token")
+                );
+            }
+            other => panic!("expected stdio config, got {other:?}"),
+        }
+
+        match &loaded
+            .mcp()
+            .get("remote-headers")
+            .expect("remote server should exist")
+            .config
+        {
+            McpServerConfig::Http(config) => {
+                assert_eq!(config.url, "https://api.example.com/mcp");
+                assert_eq!(
+                    config.headers.get("Authorization").map(String::as_str),
+                    Some("Bearer secret-token")
+                );
+            }
+            other => panic!("expected http config, got {other:?}"),
+        }
+
+        std::env::remove_var("CLAW_TEST_MCP_HEADER_TOKEN_92");
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 

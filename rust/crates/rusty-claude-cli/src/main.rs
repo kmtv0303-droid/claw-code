@@ -1953,7 +1953,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             output_format,
         }),
         "mcp" => Ok(CliAction::Mcp {
-            args: join_optional_args(&rest[1..]),
+            args: join_mcp_args(&rest[1..]),
             output_format,
         }),
         // #145: `plugins` was routed through the prompt fallback because no
@@ -2567,6 +2567,25 @@ fn try_resolve_bare_skill_prompt(cwd: &Path, trimmed: &str) -> Option<String> {
 
 fn join_optional_args(args: &[String]) -> Option<String> {
     let joined = args.join(" ");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Join `claw mcp ...` argv for the string-based command handler, re-quoting
+/// tokens that contain whitespace so shell-quoted values (header values, JSON
+/// payloads) keep their boundaries through the joined representation.
+fn join_mcp_args(args: &[String]) -> Option<String> {
+    let joined = args
+        .iter()
+        .map(|arg| {
+            if arg.chars().any(char::is_whitespace) {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
     let trimmed = joined.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -10231,8 +10250,10 @@ fn render_help_topic(topic: LocalHelpTopic) -> String {
   Related          /plugins · claw plugins --help"
             .to_string(),
         LocalHelpTopic::Mcp => "MCP Servers
-  Usage            claw mcp [list|show <server>] [--output-format <format>]
-  Purpose          inspect configured MCP servers and their connection status
+  Usage            claw mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>] [--output-format <format>]
+  Purpose          inspect configured MCP servers and manage server config entries
+  Add flags        --transport stdio|sse|http|ws · --scope local|project|user · --env KEY=value · --header \"Name: value\"
+  Scopes           local → .claw/settings.local.json · project → .mcp.json · user → ~/.claw/settings.json
   Formats          text (default), json
   Related          /mcp · claw mcp list"
             .to_string(),
@@ -17296,7 +17317,7 @@ mod tests {
         assert!(help.contains("/cost"));
         assert!(help.contains("/resume <session-path>"));
         assert!(help.contains("/config [env|hooks|model|plugins]"));
-        assert!(help.contains("/mcp [list|show <server>|help]"));
+        assert!(help.contains("/mcp [list|show <server>|add <name> <target>|add-json <name> <json>|remove <server>|help]"));
         assert!(help.contains("/memory"));
         assert!(help.contains("/init"));
         assert!(help.contains("/diff"));
@@ -19293,12 +19314,16 @@ UU conflicted.rs",
         let workspace = temp_dir();
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
+        // `http` now connects at startup, so this test exercises the
+        // still-unsupported `ws` transport to validate structural surfacing of
+        // unsupported servers without attempting any network I/O.
         fs::write(
             config_home.join("settings.json"),
             r#"{
               "mcpServers": {
                 "remote": {
-                  "url": "https://example.test/mcp"
+                  "type": "ws",
+                  "url": "wss://example.test/mcp"
                 }
               }
             }"#,
@@ -19332,7 +19357,7 @@ UU conflicted.rs",
         );
         assert_eq!(
             search_json["mcp_degraded"]["failed_servers"][0]["error"]["context"]["transport"],
-            "http"
+            "ws"
         );
 
         let _ = fs::remove_dir_all(config_home);
